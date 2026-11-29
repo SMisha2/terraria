@@ -1,0 +1,47 @@
+{
+  "product": "Terraria Cloud Launcher",
+  "schemaVersion": 1,
+  "version": "2026.11.29.25",
+  "minimumUpdaterVersion": "1.1.0",
+  "releaseNotes": "Исправлена кодировка PowerShell для Windows PowerShell 5.1: скрипты теперь сохранены в UTF-8 с BOM. Обновлятор проверяет BOM и строгую корректность UTF-8 до замены файлов. Конфигурация, миры, профили модов, резервные копии и логи сохраняются.",
+  "files": [
+    {
+      "path": "TerrariaCloud.ps1",
+      "sizeBytes": 179823,
+      "sha256": "388940c8a892396f01efdc91d0cec33bd29a4f6a189deb6e06d35d430a96f39f",
+      "parts": [
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.25/TerrariaCloud.ps1.part01",
+          "sizeBytes": 32003,
+          "sha256": "5bd5e394309c64f1e1da5882cb53979b406318728feeb8b357e89d67bc8f24f4"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.25/TerrariaCloud.ps1.part02",
+          "sizeBytes": 32000,
+          "sha256": "e36cefbf86ad7ae7a49b0dc430f38b40b0ae3a111ddf29f3b19daad435b04c3f"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.25/TerrariaCloud.ps1.part03",
+          "sizeBytes": 32000,
+          "sha256": "208f2bdb03ff25a7c8f830e906a098a887cc435cd7eebae2e84b88972b3bb851"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.25/TerrariaCloud.ps1.part04",
+          "sizeBytes": 31999,
+          "sha256": "be49e0f28fa64aedaae04c9a67febd99285c0580ff9512adcf447e1732c0eaa"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.25/TerrariaCloud.ps1.part05",
+          "sizeBytes": 31999,
+          "sha256": "1b7a968b46abb3cb80408008759cd79205b24c9bec88d003d9cf548c4f3ef29f"
+        }
+      ]
+    },
+    {
+      "path": "launcher-version.txt",
+      "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.25/launcher-version.txt",
+      "sizeBytes": 14,
+      "sha256": "4a0ee61654d5ae66d7ab1416b5ddd20c907d518e4569d8536db56879c64ef3d4"
+    }
+  ]
+}

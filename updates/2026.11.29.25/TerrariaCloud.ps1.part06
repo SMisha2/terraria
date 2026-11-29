@@ -1,0 +1,250 @@
+ра.'
+                $downloadMode = 'apps-script-base64-fallback'
+                $download = Invoke-CloudApi -Action 'download' -Data @{
+                    worldId = [string]$world.id
+                    token = $token
+                    wldFileId = [string]$acquire.wldFileId
+                    twldFileId = [string]$acquire.twldFileId
+                }
+                $wldBytes = [Convert]::FromBase64String([string]$download.wldBase64)
+                if ($wldBytes.Length -ne [int]$download.wldSize) { throw 'Резервная загрузка вернула неполный .wld.' }
+                if ((Get-Sha256Bytes -Bytes $wldBytes) -ne [string]$download.wldSha256) { throw 'SHA-256 .wld из резервного маршрута не совпал.' }
+                $fallbackWld = Join-Path $script:LocalDataRoot ('fallback-' + [Guid]::NewGuid().ToString('N') + '.wld')
+                try {
+                    [IO.File]::WriteAllBytes($fallbackWld, $wldBytes)
+                    Test-TerrariaWorldFile -Path $fallbackWld | Out-Null
+                } finally { Remove-Item -LiteralPath $fallbackWld -Force -ErrorAction SilentlyContinue }
+
+                $twldBytes = $null
+                if ($download.twldPresent) {
+                    $twldBytes = [Convert]::FromBase64String([string]$download.twldBase64)
+                    if ($twldBytes.Length -ne [int]$download.twldSize) { throw 'Резервная загрузка вернула неполный .twld.' }
+                    if ((Get-Sha256Bytes -Bytes $twldBytes) -ne [string]$download.twldSha256) { throw 'SHA-256 .twld из резервного маршрута не совпал.' }
+                }
+            }
+            Write-Log ('Источник загрузки мира: ' + $downloadMode)
+            Install-DownloadedWorldPair -WldBytes $wldBytes -TwldBytes $twldBytes -ExpectedWldSha ([string]$download.wldSha256) -ExpectedTwldSha ([string]$download.twldSha256)
+        } finally {
+            Remove-Item -LiteralPath $tempWld,$tempTwld -Force -ErrorAction SilentlyContinue
+        }
+        # Host mods are prepared in an isolated per-world Mods folder above.
+        # The server uses explicit -world/-port/-maxplayers/-modpath/-tmlsavedirectory arguments.
+
+        Write-Host ''
+        Write-Host 'СЕРВЕР ЗАПУСКАЕТСЯ' -ForegroundColor Green
+        Write-Host 'Порт: 7777/TCP'
+        Write-Host ('Публичный IPv4: ' + $(if ($publicIp) { $publicIp } else { 'не определён' }))
+        Write-Host ('Локальный IPv4: ' + $(if ($localIp) { $localIp } else { 'не определён' }))
+        Write-Host 'После запуска появится отдельное окно управления: остановка с сохранением или аварийное завершение без сохранения.'
+        Write-Host 'Крестик окна управления сворачивает его. Не закрывайте окно консоли лаунчера.'
+        Write-Host ''
+
+        Write-Info ('Профиль хоста: активировано ' + $hostModSetup.EnabledCount + ' модов; доступно ' + $hostModSetup.AvailableCount + '.')
+        $process = Start-TModLoaderProcess -Installation $installation -WorldPath $worldPath -ModDirectory $hostModSetup.ModsDirectory -ServerSaveDirectory $hostModSetup.SaveDirectory -EnabledNames ([string[]]$hostModSetup.EnabledNames)
+        Register-CtrlCHandler
+        $exitCode = Wait-ForServer -Process $process -Token $token -PublicIp $publicIp -LocalIp $localIp -ExpectedTwld $expectedTwld -InitialLeaseUntilUtc ([string]$acquire.leaseUntil)
+        $serverStarted = [bool]$script:ServerWasOnline
+        if ([int]$script:CurrentCloudRevision -gt 0) { $baseRevision = [int]$script:CurrentCloudRevision }
+        Unregister-CtrlCHandler
+        Write-Log ('Сервер остановлен. Режим=' + $script:ServerStopMode + '; последняя облачная ревизия=' + $baseRevision + '; код=' + $exitCode)
+
+        if ($script:ServerStopMode -eq 'ForceNoSave' -or $script:ServerStopMode -eq 'UnexpectedExit' -or $script:ServerStopMode -eq 'SafetyForced') {
+            $reason = [string]$script:ServerStopMode
+            if ($script:ServerStopMode -eq 'ForceNoSave') { $reason = 'Пользователь принудительно завершил сервер без сохранения.' }
+            elseif ($script:ServerStopMode -eq 'UnexpectedExit') { $reason = 'Сервер неожиданно завершился с ненулевым кодом; локальный файл не считается безопасным для публикации.' }
+            else { $reason = 'Сервер был принудительно остановлен защитной логикой после проблемы с портом или облачной арендой.' }
+            try { Save-UnsafeRecoveryCandidate -WorldPath $worldPath -TwldPath $twldPath -Reason $reason -CloudRevision $baseRevision | Out-Null }
+            catch { Write-Warn ('Не удалось создать дополнительный аварийный кандидат: ' + $_.Exception.Message) }
+            if ($acquired -and $serverStarted) { [void](Abandon-CloudLeaseWithoutPublishing -Token $token -Reason $reason) }
+            Write-Warn ('Текущая локальная версия НЕ опубликована. В Google Drive оставлена последняя подтверждённая ревизия ' + $baseRevision + '.')
+        }
+        elseif ($script:ServerStopMode -eq 'ForceSaveHardKilled' -or ($exitCode -ne 0 -and $script:SafeStopSnapshotManifest)) {
+            if (-not $script:SafeStopSnapshotManifest) { throw 'Нет проверенной копии после save; публикация отменена.' }
+            $manifestPath = Convert-VerifiedCheckpointToFinal -ManifestPath $script:SafeStopSnapshotManifest
+            Write-Warn 'Сервер пришлось принудительно завершить после сохранения. Публикую только проверенный снимок, созданный ДО принудительного завершения.'
+            Publish-PendingManifest -ManifestPath $manifestPath | Out-Null
+            $manifestPath = $null
+            Remove-SessionPendingCheckpoints -WorldId ([string]$world.id) -Token $token
+        }
+        elseif ($exitCode -eq 0 -and $script:ServerStopMode -in @('NormalExit', 'ForceSaveGraceful', 'SafetyGraceful')) {
+            Save-FinalLocalBackup
+            $manifestPath = New-PendingSnapshot -Token $token -BaseRevision $baseRevision -WorldPath $worldPath -TwldPath $twldPath -ExpectedTwld $expectedTwld
+            if ($script:SafeStopSnapshotManifest -and (Test-Path -LiteralPath $script:SafeStopSnapshotManifest)) {
+                try {
+                    $oldSafe = Get-Content -LiteralPath $script:SafeStopSnapshotManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+                    Remove-PendingFiles -ManifestPath $script:SafeStopSnapshotManifest -Manifest $oldSafe
+                } catch { }
+                $script:SafeStopSnapshotManifest = $null
+            }
+            try {
+                Publish-PendingManifest -ManifestPath $manifestPath | Out-Null
+                $manifestPath = $null
+                Remove-SessionPendingCheckpoints -WorldId ([string]$world.id) -Token $token
+            } catch {
+                Write-Fail ('Не удалось опубликовать мир: ' + $_.Exception.Message)
+                Write-Warn 'Локальная копия мира сохранена в папке pending и backups. Не удаляйте её.'
+                while ($true) {
+                    Write-Host ''
+                    Write-Host '[R] Повторить публикацию сейчас   [S] Сохранить копию и выйти (блокировка истечёт автоматически)'
+                    $answer = Read-Host 'Ваш выбор'
+                    if ($answer -match '^[Rr]$') {
+                        try {
+                            Publish-PendingManifest -ManifestPath $manifestPath | Out-Null
+                            $manifestPath = $null
+                            Remove-SessionPendingCheckpoints -WorldId ([string]$world.id) -Token $token
+                            break
+                        } catch {
+                            Write-Fail ('Повторная публикация не удалась: ' + $_.Exception.Message)
+                            Write-Warn 'Копия по-прежнему сохранена. Можно повторить через пункт «Повторить публикацию» в главном меню.'
+                        }
+                    } elseif ($answer -match '^[Ss]$') {
+                        Write-Warn 'Блокировка не снята вручную. Она истечёт автоматически примерно через 10 минут. Локальную копию можно будет отправить позже.'
+                        break
+                    }
+                }
+            }
+        }
+        else {
+            # Never auto-publish a non-zero or unclassified exit. Keep an untrusted
+            # local recovery candidate and abandon the lease without changing Drive.
+            $reason = 'Процесс сервера завершился нештатно (код ' + $exitCode + '). Публикация текущего файла отключена во избежание повреждения мира.'
+            try { Save-UnsafeRecoveryCandidate -WorldPath $worldPath -TwldPath $twldPath -Reason $reason -CloudRevision $baseRevision | Out-Null } catch { }
+            if ($acquired -and $serverStarted) { [void](Abandon-CloudLeaseWithoutPublishing -Token $token -Reason $reason) }
+            Write-Warn 'Автоматическая публикация отменена: сервер завершился нештатно, поэтому текущий файл считается неподтверждённым.'
+        }
+    } catch {
+        if ($script:ServerWasOnline) { $serverStarted = $true }
+        Write-Fail $_.Exception.Message
+        Write-Log ('Create-CloudServer: ' + $_.Exception.ToString()) 'ERROR'
+        if ($process -and -not $process.HasExited) {
+            Stop-TModLoaderProcess -Process $process -Reason 'ошибка лаунчера' | Out-Null
+        }
+        if ($acquired -and -not $serverStarted) {
+            try { Invoke-CloudApi -Action 'release' -Data @{ worldId = [string]$world.id; token = $token; reason = 'preflight-abort'; uploadId = '' } | Out-Null } catch { Write-Warn 'Не удалось сразу освободить предварительную блокировку. Она истечёт автоматически.' }
+        }
+        if ($serverStarted -and -not $manifestPath -and $script:ServerStopMode -notin @('ForceNoSave', 'UnexpectedExit', 'SafetyForced')) {
+            Write-Warn 'Сервер уже был запущен. Сохраняю доступный локальный кандидат; публикация будет доступна только после проверки.'
+            try {
+                if ([int]$script:CurrentCloudRevision -gt 0) { $baseRevision = [int]$script:CurrentCloudRevision }
+                Save-UnsafeRecoveryCandidate -WorldPath $worldPath -TwldPath $twldPath -Reason 'Ошибка лаунчера во время или после работы сервера; ручная проверка обязательна.' -CloudRevision $baseRevision | Out-Null
+                if ($acquired) { [void](Abandon-CloudLeaseWithoutPublishing -Token $token -Reason 'launcher-error-no-auto-publish') }
+                Write-Warn 'Содержимое сохранено как небезопасный кандидат и не будет опубликовано автоматически.'
+            } catch {
+                Write-Fail ('Не удалось создать файл отложенной публикации: ' + $_.Exception.Message)
+                Write-Warn 'Не удаляйте папки backups и pending и не заменяйте облачный мир вручную.'
+            }
+        }
+    } finally {
+        Unregister-CtrlCHandler
+        Close-ServerControlWindow
+        if ($process -and -not $process.HasExited) {
+            try {
+                if ($script:StopRequest -eq 'FORCE_NO_SAVE' -or $script:ServerStopMode -eq 'ForceNoSave') {
+                    [void](Stop-TModLoaderHard -Process $process -Reason 'финальная защита при аварийном завершении без сохранения')
+                } else {
+                    Stop-TModLoaderProcess -Process $process -Reason 'завершение лаунчера' -GraceSeconds 45 | Out-Null
+                }
+            } catch { Write-Log ('Final process shutdown failed: ' + $_.Exception.Message) 'ERROR' }
+        }
+        if ('TclServerJob' -as [type]) { try { [TclServerJob]::Close() } catch { } }
+        if ($process) { try { $process.Dispose() } catch { } }
+        $script:ServerProcess = $null
+    }
+}
+
+function Retry-PendingPublication {
+    $manifests = @(Get-ChildItem -LiteralPath $script:PendingRoot -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object {
+        try {
+            $m = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($m.worldId -and $m.worldPath -and $m.wldSha256) { [pscustomobject]@{ File = $_; Manifest = $m } }
+        } catch { Write-Log ('Пропущен повреждённый manifest pending: ' + $_.FullName) 'ERROR' }
+    })
+    if ($manifests.Count -eq 0) { Write-Info 'Нет сохранённых публикаций, ожидающих отправки.'; return }
+
+    Write-Host ''
+    Write-Host 'ОЖИДАЮЩИЕ ПУБЛИКАЦИИ' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $manifests.Count; $i++) {
+        $m = $manifests[$i].Manifest
+        $sizeMb = 0
+        try { $sizeMb = [math]::Round((Get-Item -LiteralPath ([string]$m.worldPath)).Length / 1MB, 2) } catch { }
+        Write-Host ('  [{0}] {1} | базовая ревизия {2} | {3} МБ | {4}' -f ($i + 1), $m.worldName, $m.baseRevision, $sizeMb, $m.createdAt)
+    }
+    Write-Host '  [0] Назад'
+    $answer = Read-Host 'Номер снимка для публикации'
+    if ($answer -eq '0') { return }
+    $selection = -1
+    if (-not [int]::TryParse($answer, [ref]$selection) -or $selection -lt 1 -or $selection -gt $manifests.Count) { Write-Warn 'Номер снимка указан неверно.'; return }
+    $manifestFile = $manifests[$selection - 1].File
+    $manifest = $manifests[$selection - 1].Manifest
+
+    try {
+        $state = Get-CloudState -WorldId ([string]$manifest.worldId)
+        if (-not $state.worldReady) { throw 'Облачный мир не инициализирован.' }
+        if ($state.lastUploadId -eq [string]$manifest.uploadId -and $state.lastUploadWldSha256 -eq [string]$manifest.wldSha256 -and (($state.lastUploadTwldSha256 -as [string]) -eq ($manifest.twldSha256 -as [string]))) {
+            Write-Ok 'Этот снимок уже опубликован. Повторная загрузка не требуется.'
+            if ($manifest.token) { try { Invoke-CloudApi -Action 'release' -Data @{ worldId = [string]$manifest.worldId; token = [string]$manifest.token; uploadId = [string]$manifest.uploadId } | Out-Null } catch { } }
+            Remove-PendingFiles -ManifestPath $manifestFile.FullName -Manifest $manifest
+            return
+        }
+        if ([int]$state.revision -ne [int]$manifest.baseRevision) { throw ('В Google Drive уже другая ревизия (' + $state.revision + '), а локальный снимок основан на ревизии ' + $manifest.baseRevision + '. Автоматическая перезапись запрещена.') }
+        if ($state.serverBusy) { throw 'Мир всё ещё заблокирован другим хостом. Дождитесь окончания его сессии или истечения аренды.' }
+
+        $token = [Guid]::NewGuid().ToString('N')
+        Invoke-CloudApi -Action 'acquire' -Data @{
+            worldId = [string]$manifest.worldId; token = $token; expectedRevision = [int]$state.revision
+            hostName = $env:COMPUTERNAME; publicIp = Get-PublicIPv4; localIp = Get-LocalIPv4
+        } | Out-Null
+        $manifest.token = $token
+        $manifest.uploadId = [Guid]::NewGuid().ToString('N')
+        $manifest.baseRevision = [int]$state.revision
+        $manifest.checkpoint = $false
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestFile.FullName -Encoding UTF8
+        Publish-PendingManifest -ManifestPath $manifestFile.FullName | Out-Null
+    } catch {
+        Write-Fail $_.Exception.Message
+        Write-Warn 'Ничего не удалено: выбранный снимок остаётся в pending. Подробности — в logs.'
+        Write-Log ('Retry-PendingPublication: ' + $_.Exception.ToString()) 'ERROR'
+    }
+}
+
+function Show-MainMenu {
+    while ($true) {
+        Clear-Host
+        Write-Host '========================================' -ForegroundColor DarkCyan
+        Write-Host '       TERRARIA CLOUD LAUNCHER' -ForegroundColor Cyan
+        Write-Host '========================================' -ForegroundColor DarkCyan
+        Write-Host ''
+        Write-Host '  [1] Загрузить локальный мир в Google Drive'
+        Write-Host '  [2] Создать сервер (выбрать облачный мир)'
+        Write-Host '  [3] Подключиться (выбрать мир)'
+        Write-Host '  [4] Проверить состояние мира'
+        Write-Host '  [5] Повторить публикацию сохранённого мира'
+        Write-Host '  [6] Моды хоста: сохранить набор или сразу запустить'
+        Write-Host '  [7] Выход'
+        Write-Host ''
+        Write-Host '========================================' -ForegroundColor DarkCyan
+        $choice = Read-Host 'Выберите действие'
+        switch ($choice) {
+            '1' { Import-LocalWorldToCloud; Read-Host 'Нажмите Enter для возврата в меню' | Out-Null }
+            '2' { Create-CloudServer; Read-Host 'Нажмите Enter для возврата в меню' | Out-Null }
+            '3' { Connect-ExistingServer; Read-Host 'Нажмите Enter для возврата в меню' | Out-Null }
+            '4' { Show-CloudState; Read-Host 'Нажмите Enter для возврата в меню' | Out-Null }
+            '5' { Retry-PendingPublication; Read-Host 'Нажмите Enter для возврата в меню' | Out-Null }
+            '6' { Manage-HostMods; Read-Host 'Нажмите Enter для возврата в меню' | Out-Null }
+            '7' { return }
+            default { Write-Warn 'Введите число от 1 до 7.'; Start-Sleep -Milliseconds 900 }
+        }
+    }
+}
+
+try {
+    Initialize-Launcher
+    Show-MainMenu
+} catch {
+    Write-Host ''
+    Write-Fail $_.Exception.Message
+    Write-Log ('Fatal: ' + $_.Exception.ToString()) 'FATAL'
+    Write-Host ('Лог: ' + $script:LogPath) -ForegroundColor Gray
+    Read-Host 'Нажмите Enter для выхода' | Out-Null
+    exit 1
+}

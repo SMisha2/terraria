@@ -1,0 +1,544 @@
+m.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct TclKeyEventRecord {
+    [MarshalAs(UnmanagedType.Bool)] public bool KeyDown;
+    public ushort RepeatCount;
+    public ushort VirtualKeyCode;
+    public ushort VirtualScanCode;
+    public char UnicodeChar;
+    public uint ControlKeyState;
+}
+[StructLayout(LayoutKind.Explicit)]
+public struct TclInputRecord {
+    [FieldOffset(0)] public ushort EventType;
+    [FieldOffset(4)] public TclKeyEventRecord KeyEvent;
+}
+public static class TclConsoleInput {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", EntryPoint="WriteConsoleInputW", SetLastError=true, CharSet=CharSet.Unicode)]
+    private static extern bool WriteConsoleInputW(IntPtr input, [In] TclInputRecord[] records, uint count, out uint written);
+    public static void SendLine(string text) {
+        string value = text + "\r";
+        TclInputRecord[] records = new TclInputRecord[value.Length * 2];
+        int n = 0;
+        foreach (char ch in value) {
+            TclKeyEventRecord key = new TclKeyEventRecord();
+            key.KeyDown = true; key.RepeatCount = 1; key.UnicodeChar = ch;
+            records[n].EventType = 1; records[n].KeyEvent = key; n++;
+            key.KeyDown = false;
+            records[n].EventType = 1; records[n].KeyEvent = key; n++;
+        }
+        IntPtr handle = GetStdHandle(-10);
+        if (handle == IntPtr.Zero || handle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error(), "STD_INPUT_HANDLE недоступен");
+        uint written;
+        if (!WriteConsoleInputW(handle, records, (uint)records.Length, out written)) throw new Win32Exception(Marshal.GetLastWin32Error(), "Не удалось передать команду в консоль сервера");
+        if (written != records.Length) throw new InvalidOperationException("Команда передана в консоль не полностью.");
+    }
+}
+'@
+        Add-Type -TypeDefinition $source -Language CSharp -ErrorAction Stop
+        $script:ServerConsoleTypeLoaded = $true
+    }
+    [TclConsoleInput]::SendLine($Command)
+    Write-Log ('Команда серверной консоли отправлена: ' + $Command)
+}
+
+function New-StableCheckpointSnapshot {
+    param(
+        [string]$Token,
+        [int]$BaseRevision,
+        [bool]$ExpectedTwld,
+        [DateTime]$RequireWldWriteAfterUtc = [DateTime]::MinValue
+    )
+    $wld = Get-WorldFilePath
+    $twld = Get-TwldFilePath
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        if (-not (Test-Path -LiteralPath $wld -PathType Leaf)) { Start-Sleep -Seconds 2; continue }
+        if ($ExpectedTwld -and -not (Test-Path -LiteralPath $twld -PathType Leaf)) { Start-Sleep -Seconds 2; continue }
+        $beforeWld = Get-Item -LiteralPath $wld
+        if ($RequireWldWriteAfterUtc -ne [DateTime]::MinValue -and $beforeWld.LastWriteTimeUtc -le $RequireWldWriteAfterUtc) { Start-Sleep -Seconds 2; continue }
+        $beforeTwld = if (Test-Path -LiteralPath $twld) { Get-Item -LiteralPath $twld } else { $null }
+        Start-Sleep -Seconds 2
+        if ('System.Windows.Forms.Application' -as [type]) { try { [System.Windows.Forms.Application]::DoEvents() } catch { } }
+        $middleWld = Get-Item -LiteralPath $wld -ErrorAction SilentlyContinue
+        $middleTwld = if (Test-Path -LiteralPath $twld) { Get-Item -LiteralPath $twld } else { $null }
+        if (-not $middleWld -or $beforeWld.Length -ne $middleWld.Length -or $beforeWld.LastWriteTimeUtc.Ticks -ne $middleWld.LastWriteTimeUtc.Ticks) { continue }
+        if (($null -ne $beforeTwld) -ne ($null -ne $middleTwld)) { continue }
+        if ($beforeTwld -and ($beforeTwld.Length -ne $middleTwld.Length -or $beforeTwld.LastWriteTimeUtc.Ticks -ne $middleTwld.LastWriteTimeUtc.Ticks)) { continue }
+        $manifestPath = $null
+        try {
+            $manifestPath = New-PendingSnapshot -Token $Token -BaseRevision $BaseRevision -WorldPath $wld -TwldPath $twld -ExpectedTwld $ExpectedTwld -Checkpoint $true
+            $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $afterWld = Get-Item -LiteralPath $wld
+            $afterTwld = if (Test-Path -LiteralPath $twld) { Get-Item -LiteralPath $twld } else { $null }
+            $stable = ($afterWld.Length -eq $middleWld.Length -and $afterWld.LastWriteTimeUtc.Ticks -eq $middleWld.LastWriteTimeUtc.Ticks)
+            if ($stable -and (($null -ne $afterTwld) -eq ($null -ne $middleTwld))) {
+                if ($afterTwld -and ($afterTwld.Length -ne $middleTwld.Length -or $afterTwld.LastWriteTimeUtc.Ticks -ne $middleTwld.LastWriteTimeUtc.Ticks)) { $stable = $false }
+            } else { $stable = $false }
+            if ($stable -and (Get-Sha256Hex $wld) -eq [string]$manifest.wldSha256) {
+                if ($manifest.twldPath) { if ((Get-Sha256Hex $twld) -ne [string]$manifest.twldSha256) { $stable = $false } }
+                elseif ($ExpectedTwld) { $stable = $false }
+            } else { $stable = $false }
+            if ($stable) { return $manifestPath }
+            Remove-PendingFiles -ManifestPath $manifestPath -Manifest $manifest
+            $manifestPath = $null
+        } catch {
+            if ($manifestPath -and (Test-Path -LiteralPath $manifestPath)) {
+                try { $m = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json; Remove-PendingFiles -ManifestPath $manifestPath -Manifest $m } catch { }
+            }
+            Write-Log ('Попытка стабильного снимка не удалась: ' + $_.Exception.Message) 'WARN'
+        }
+    }
+    return $null
+}
+
+function Invoke-CloudAutosaveCheckpoint {
+    param([string]$Token, [int]$BaseRevision, [bool]$ExpectedTwld)
+    $worldName = Get-SelectedWorldName
+    $worldId = Get-SelectedWorldId
+    try {
+        $existing = @(Get-ChildItem -LiteralPath $script:PendingRoot -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object {
+            try {
+                $m = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($m.checkpoint -eq $true -and [string]$m.worldId -eq [string]$worldId -and [string]$m.token -eq $Token) {
+                    [pscustomobject]@{ File = $_; Manifest = $m }
+                }
+            } catch { }
+        })
+
+        # First save locally even when Google is unreachable. The cloud lookup is
+        # best-effort here; a failed network must never prevent a fresh local snapshot.
+        $cloudBefore = $null
+        try {
+            $cloudBefore = Get-CloudState -WorldId ([string]$worldId)
+            if ($existing.Count -gt 0) {
+                $matchedCommitted = $false
+                foreach ($entry in $existing) {
+                    $m = $entry.Manifest
+                    if ([string]$cloudBefore.lastUploadId -eq [string]$m.uploadId -and
+                        [string]$cloudBefore.wldSha256 -eq [string]$m.wldSha256 -and
+                        ([string]$cloudBefore.twldSha256 -eq [string]$m.twldSha256)) {
+                        Remove-PendingFiles -ManifestPath $entry.File.FullName -Manifest $m
+                        $matchedCommitted = $true
+                        Write-Log ('Облако уже подтвердило предыдущую контрольную копию: ревизия ' + $cloudBefore.revision)
+                    }
+                }
+                if ([int]$cloudBefore.revision -ne $BaseRevision -and -not $matchedCommitted) {
+                    throw 'Облачная ревизия изменилась вне ожидаемой публикации. Существующие локальные снимки сохранены; перезапись запрещена.'
+                }
+                $BaseRevision = [int]$cloudBefore.revision
+                $script:CurrentCloudRevision = $BaseRevision
+            }
+        } catch {
+            if ($_.Exception.Message -like 'Облачная ревизия изменилась вне ожидаемой публикации*') { throw }
+            Write-Warn ('Не удалось заранее проверить облачную ревизию; сначала сохраню локальный снимок: ' + $_.Exception.Message)
+            Write-Log ('Autosave preflight cloud-state unavailable: ' + $_.Exception.ToString()) 'WARN'
+        }
+
+        Write-Info ('Создаю аварийную контрольную копию мира «' + $worldName + '»...')
+        Send-ServerConsoleCommand -Command 'save'
+        Start-Sleep -Seconds 5
+        $snapshot = New-StableCheckpointSnapshot -Token $Token -BaseRevision $BaseRevision -ExpectedTwld $ExpectedTwld
+        if (-not $snapshot) {
+            Write-Warn 'Файлы мира пока меняются или заняты. Следующая попытка будет через заданный интервал.'
+            return $BaseRevision
+        }
+        $manifest = Get-Content -LiteralPath $snapshot -Raw -Encoding UTF8 | ConvertFrom-Json
+
+        # If Apps Script was unreachable before the save, retry now. If it is still
+        # unreachable, keep this verified local snapshot for later publication.
+        try { $cloud = Get-CloudState -WorldId ([string]$worldId) }
+        catch {
+            Write-Warn ('Мир сохранён локально, но Google Apps Script пока недоступен: ' + $_.Exception.Message)
+            Write-Log ('Checkpoint is safely pending locally; cloud state lookup failed: ' + $_.Exception.ToString()) 'ERROR'
+            return $BaseRevision
+        }
+
+        # Reconcile a previous request whose HTTP reply may have been lost.
+        $previousCommitMatched = $false
+        foreach ($entry in $existing) {
+            $old = $entry.Manifest
+            if ([string]$cloud.lastUploadId -eq [string]$old.uploadId -and
+                [string]$cloud.wldSha256 -eq [string]$old.wldSha256 -and
+                ([string]$cloud.twldSha256 -eq [string]$old.twldSha256)) {
+                $previousCommitMatched = $true
+            }
+        }
+        if ([int]$cloud.revision -ne $BaseRevision -and -not $previousCommitMatched) {
+            Write-Log ('Ревизия облака изменилась: ожидалась ' + $BaseRevision + ', получена ' + $cloud.revision) 'ERROR'
+            throw 'Облачная ревизия изменилась во время контрольного сохранения. Новая локальная копия оставлена в pending; автоматическая перезапись запрещена.'
+        }
+        if ($previousCommitMatched) {
+            $BaseRevision = [int]$cloud.revision
+            $manifest.baseRevision = $BaseRevision
+            $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $snapshot -Encoding UTF8
+            $script:CurrentCloudRevision = $BaseRevision
+        }
+
+        if ([string]$cloud.wldSha256 -eq [string]$manifest.wldSha256 -and ([string]$cloud.twldSha256 -eq [string]$manifest.twldSha256)) {
+            Remove-PendingFiles -ManifestPath $snapshot -Manifest $manifest
+            foreach ($entry in $existing) { if (Test-Path -LiteralPath $entry.File.FullName) { Remove-PendingFiles -ManifestPath $entry.File.FullName -Manifest $entry.Manifest } }
+            Write-Info 'Облачная копия уже содержит эти изменения; лишняя загрузка не требуется.'
+            return [int]$cloud.revision
+        }
+
+        # The new snapshot has been fully copied and verified. Only now may older
+        # pending checkpoints from this same lease be superseded by this newer save.
+        foreach ($entry in $existing) {
+            if (Test-Path -LiteralPath $entry.File.FullName) {
+                Remove-PendingFiles -ManifestPath $entry.File.FullName -Manifest $entry.Manifest
+            }
+        }
+        return (Publish-PendingManifest -ManifestPath $snapshot)
+    } catch {
+        Write-Warn ('Контрольная копия не отправлена: ' + $_.Exception.Message)
+        Write-Warn 'Сервер продолжит работу. Проверенная локальная копия остаётся в pending, если этап копирования завершился.'
+        Write-Log ('Autosave checkpoint: ' + $_.Exception.ToString()) 'ERROR'
+        return $BaseRevision
+    }
+}
+
+function Show-ServerControlWindow {
+    param([string]$WorldName)
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+
+    $script:StopRequest = $null
+    $script:AllowServerControlClose = $false
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Terraria Cloud Launcher — управление сервером'
+    $form.StartPosition = 'CenterScreen'
+    $form.Size = [System.Drawing.Size]::new(620, 250)
+    $form.MinimumSize = [System.Drawing.Size]::new(620, 250)
+    $form.MaximumSize = [System.Drawing.Size]::new(620, 250)
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $true
+    $form.ShowInTaskbar = $true
+    $form.TopMost = $true
+    $form.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text = 'Сервер запущен: ' + $WorldName
+    $title.Font = [System.Drawing.Font]::new('Segoe UI', 12, [System.Drawing.FontStyle]::Bold)
+    $title.AutoSize = $true
+    $title.Left = 16; $title.Top = 14
+    $form.Controls.Add($title)
+
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = 'Выберите способ остановки. Окно консоли Terraria остаётся открытым.'
+    $hint.AutoSize = $true
+    $hint.Left = 18; $hint.Top = 49
+    $form.Controls.Add($hint)
+
+    $saveButton = New-Object System.Windows.Forms.Button
+    $saveButton.Text = 'ОСТАНОВИТЬ С СОХРАНЕНИЕМ'
+    $saveButton.Left = 18; $saveButton.Top = 84; $saveButton.Width = 275; $saveButton.Height = 48
+    $saveButton.BackColor = [System.Drawing.Color]::FromArgb(220, 245, 225)
+    $saveButton.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $form.Controls.Add($saveButton)
+
+    $noSaveButton = New-Object System.Windows.Forms.Button
+    $noSaveButton.Text = 'АВАРИЙНО ЗАКРЫТЬ БЕЗ СОХРАНЕНИЯ'
+    $noSaveButton.Left = 305; $noSaveButton.Top = 84; $noSaveButton.Width = 295; $noSaveButton.Height = 48
+    $noSaveButton.BackColor = [System.Drawing.Color]::FromArgb(255, 225, 225)
+    $noSaveButton.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $form.Controls.Add($noSaveButton)
+
+    $status = New-Object System.Windows.Forms.Label
+    $status.Text = 'Сервер работает. Контрольные копии выполняются автоматически.'
+    $status.Left = 18; $status.Top = 148; $status.Width = 575; $status.Height = 42
+    $status.ForeColor = [System.Drawing.Color]::DimGray
+    $form.Controls.Add($status)
+
+    $saveHandler = {
+        if ($script:StopRequest) { return }
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            'Лаунчер отправит серверу команду save, проверит и скопирует сохранённый мир, затем отправит exit. Если сервер зависнет, он будет принудительно завершён, а в облако попадёт только проверенная копия, сделанная после save. Продолжить?',
+            'Остановка с сохранением',
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+            $script:StopRequest = 'SAVE_AND_STOP'
+            $status.Text = 'Запрошено сохранение. Не закрывайте лаунчер.'
+            $saveButton.Enabled = $false
+            $noSaveButton.Enabled = $false
+        }
+    }.GetNewClosure()
+
+    $noSaveHandler = {
+        if ($script:StopRequest) { return }
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            'Сервер будет немедленно завершён принудительно. Команда save и штатный exit НЕ отправляются. Текущий локальный файл НЕ будет опубликован. В Google Drive останется последняя подтверждённая контрольная копия. При исправной сети она обычно не старше интервала автосохранения, но после неудачных загрузок может быть существенно старше. Несохранённые изменения могут быть потеряны. Продолжить?',
+            'Аварийное завершение БЕЗ сохранения',
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Error)
+        if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+            $script:StopRequest = 'FORCE_NO_SAVE'
+            $status.Text = 'Запрошено аварийное завершение без сохранения.'
+            $saveButton.Enabled = $false
+            $noSaveButton.Enabled = $false
+        }
+    }.GetNewClosure()
+
+    $closingHandler = {
+        param($sender, $eventArgs)
+        if (-not $script:AllowServerControlClose -and $eventArgs.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
+            $eventArgs.Cancel = $true
+            $sender.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+        }
+    }.GetNewClosure()
+
+    $saveButton.Add_Click($saveHandler)
+    $noSaveButton.Add_Click($noSaveHandler)
+    $form.Add_FormClosing($closingHandler)
+    [void]$form.Show()
+    $form.Activate()
+    $script:ServerControlForm = $form
+    return $form
+}
+
+function Close-ServerControlWindow {
+    if ($script:ServerControlForm) {
+        try {
+            $script:AllowServerControlClose = $true
+            $script:ServerControlForm.Close()
+            $script:ServerControlForm.Dispose()
+        } catch { }
+        $script:ServerControlForm = $null
+    }
+}
+
+function Stop-TModLoaderHard {
+    param(
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+        [string]$Reason = 'принудительное завершение'
+    )
+    if (-not $Process) { return $false }
+    try { $Process.Refresh() } catch { }
+    if ($Process.HasExited) { return $true }
+    Write-Warn ('Принудительно завершаю tModLoader: ' + $Reason + '.')
+    try {
+        $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+        if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
+            & $taskkill /PID $Process.Id /T /F 2>&1 | ForEach-Object { Write-Log ('taskkill: ' + [string]$_) 'WARN' }
+        }
+    } catch { Write-Log ('taskkill failed: ' + $_.Exception.Message) 'WARN' }
+    try {
+        if (-not $Process.HasExited) { $Process.Kill() }
+    } catch { Write-Log ('Process.Kill failed: ' + $_.Exception.Message) 'WARN' }
+    try { [void]$Process.WaitForExit(15000) } catch { }
+    try { $Process.Refresh() } catch { }
+    if (-not $Process.HasExited -and ('TclServerJob' -as [type])) {
+        try { [TclServerJob]::Close(); Write-Log 'Job Object закрыт как последняя мера принудительного завершения.' 'WARN' } catch { }
+        try { [void]$Process.WaitForExit(10000) } catch { }
+        try { $Process.Refresh() } catch { }
+    }
+    if ($Process.HasExited) {
+        $script:LastStopWasForced = $true
+        $script:LastStopWasGraceful = $false
+        return $true
+    }
+    throw 'Windows не смогла завершить процесс сервера. Не закрывайте лаунчер; проверьте процесс tModLoader в Диспетчере задач.'
+}
+
+function Save-UnsafeRecoveryCandidate {
+    param(
+        [string]$WorldPath,
+        [string]$TwldPath,
+        [string]$Reason,
+        [int]$CloudRevision
+    )
+    $worldName = Get-SelectedWorldName
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $folder = Join-Path $script:RecoveryCandidateRoot ($stamp + '_UNSAFE_' + [regex]::Replace($worldName, '[^\p{L}\p{Nd}._-]', '_'))
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $files = @()
+    foreach ($source in @($WorldPath, $TwldPath)) {
+        if (-not $source -or -not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+        $dest = Join-Path $folder ([IO.Path]::GetFileName($source))
+        try {
+            Copy-Item -LiteralPath $source -Destination $dest -Force
+            $item = Get-Item -LiteralPath $dest
+            $hash = ''
+            try { $hash = Get-Sha256Hex -Path $dest } catch { }
+            $files += [pscustomobject]@{ name = $item.Name; size = [int64]$item.Length; sha256 = $hash }
+        } catch {
+            Write-Log ('Не удалось скопировать аварийный кандидат ' + $source + ': ' + $_.Exception.Message) 'ERROR'
+        }
+    }
+    $manifest = [ordered]@{
+        warning = 'UNSAFE RECOVERY CANDIDATE. НЕ ПУБЛИКОВАТЬ АВТОМАТИЧЕСКИ.'
+        safeToPublish = $false
+        worldId = Get-SelectedWorldId
+        worldName = $worldName
+        cloudRevisionLeftUntouched = $CloudRevision
+        reason = $Reason
+        createdAtUtc = [DateTime]::UtcNow.ToString('o')
+        files = @($files)
+    }
+    [IO.File]::WriteAllText((Join-Path $folder 'RECOVERY_WARNING.json'), (ConvertTo-Json -InputObject $manifest -Depth 6), ([System.Text.UTF8Encoding]::new($false)))
+    Write-Warn ('Небезопасный локальный кандидат сохранён отдельно: ' + $folder + '. Он НЕ попадёт в очередь автоматической публикации.')
+    Write-Log ('Unsafe recovery candidate created: ' + $folder + '; reason=' + $Reason + '; files=' + $files.Count) 'WARN'
+    return $folder
+}
+
+function Abandon-CloudLeaseWithoutPublishing {
+    param([string]$Token, [string]$Reason)
+    try {
+        $result = Invoke-CloudApi -Action 'abandon' -TimeoutOverride 25 -MaxAttemptsOverride 1 -Data @{
+            worldId = (Get-SelectedWorldId)
+            token = $Token
+            reason = $Reason
+        }
+        Write-Ok ('Облачная блокировка освобождена без публикации. Ревизия Google Drive не изменена: ' + $result.revision + '.')
+        return $true
+    } catch {
+        Write-Warn ('Не удалось освободить блокировку без публикации: ' + $_.Exception.Message + '. Она автоматически истечёт по таймеру аренды.')
+        Write-Log ('abandon cloud lease failed: ' + $_.Exception.ToString()) 'ERROR'
+        return $false
+    }
+}
+
+function Wait-TModLoaderExitWithUi {
+    param(
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+        [int]$TimeoutSeconds = 60
+    )
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $Process.HasExited -and $watch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        if ('System.Windows.Forms.Application' -as [type]) { try { [System.Windows.Forms.Application]::DoEvents() } catch { } }
+        Start-Sleep -Milliseconds 200
+        try { $Process.Refresh() } catch { }
+    }
+    $watch.Stop()
+    return [bool]$Process.HasExited
+}
+
+function Invoke-ForcedSaveStop {
+    param(
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+        [string]$Token,
+        [int]$BaseRevision,
+        [bool]$ExpectedTwld
+    )
+    if ($Process.HasExited) { throw 'Сервер уже завершился; новый запрос сохранения отправить невозможно.' }
+    Write-Info 'Отправляю серверу save. Перед остановкой будет создана отдельная проверенная копия.'
+    $worldBeforeSave = Get-Item -LiteralPath (Get-WorldFilePath) -ErrorAction Stop
+    Send-ServerConsoleCommand -Command 'save'
+    Start-Sleep -Seconds 5
+    $safeManifest = New-StableCheckpointSnapshot -Token $Token -BaseRevision $BaseRevision -ExpectedTwld $ExpectedTwld -RequireWldWriteAfterUtc $worldBeforeSave.LastWriteTimeUtc
+    if (-not $safeManifest) {
+        throw 'Не удалось получить стабильную копию после команды save. Сервер оставлен работающим. Попробуйте ещё раз или выберите аварийное завершение без сохранения.'
+    }
+    $script:SafeStopSnapshotManifest = $safeManifest
+    Write-Ok 'Проверенная локальная копия после save создана. Теперь отправляю exit.'
+    try { Send-ServerConsoleCommand -Command 'exit' }
+    catch {
+        Write-Warn ('Не удалось отправить exit. Будет завершено дерево процесса, но в облако пойдёт только проверенная копия после save: ' + $_.Exception.Message)
+        [void](Stop-TModLoaderHard -Process $Process -Reason 'не удалось отправить exit после проверенного save')
+        $script:ServerStopMode = 'ForceSaveHardKilled'
+        return
+    }
+    if (Wait-TModLoaderExitWithUi -Process $Process -TimeoutSeconds 60) {
+        $script:ServerStopMode = 'ForceSaveGraceful'
+        $script:LastStopWasGraceful = $true
+        $script:LastStopWasForced = $false
+        Write-Ok 'Сервер завершился после save/exit. Будет опубликована финальная версия после остановки.'
+        return
+    }
+    Write-Warn 'Сервер завис на завершении. Принудительно закрываю процесс; будет опубликована только заранее проверенная копия после save.'
+    [void](Stop-TModLoaderHard -Process $Process -Reason 'сервер не завершился после save/exit за 60 секунд')
+    $script:ServerStopMode = 'ForceSaveHardKilled'
+}
+
+function Wait-ForServer {
+    param(
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+        [Parameter(Mandatory = $true)][string]$Token,
+        [string]$PublicIp,
+        [string]$LocalIp,
+        [bool]$ExpectedTwld = $false,
+        [string]$InitialLeaseUntilUtc = ''
+    )
+    $heartbeatSeconds = [int]$script:Config.HeartbeatSeconds
+    if ($heartbeatSeconds -lt 30) { $heartbeatSeconds = 60 }
+    $checkpointSeconds = [int]$script:Config.AutosaveCheckpointSeconds
+    if ($checkpointSeconds -lt 60) { $checkpointSeconds = 90 }
+
+    $online = $false
+    $script:ServerWasOnline = $false
+    $script:ServerStopMode = 'Running'
+    $script:StopRequest = $null
+    $script:SafeStopSnapshotManifest = $null
+    $controlForm = $null
+    $closedPortChecks = 0
+    $nextPortCheck = [DateTime]::UtcNow
+    $startupDeadline = [DateTime]::UtcNow.AddMinutes(5)
+    $nextHeartbeat = [DateTime]::UtcNow
+    $nextCheckpoint = [DateTime]::UtcNow.AddSeconds($checkpointSeconds)
+    $cancelNoticeShown = $false
+    $heartbeatFailures = 0
+    $leaseSafetyMarginSeconds = 90
+    $leaseUntilUtc = [DateTime]::UtcNow.AddMinutes(9)
+    if (-not [string]::IsNullOrWhiteSpace($InitialLeaseUntilUtc)) {
+        try { $leaseUntilUtc = [DateTime]::Parse($InitialLeaseUntilUtc).ToUniversalTime() } catch { Write-Log 'Не удалось прочитать leaseUntil от acquire; используется консервативная оценка 9 минут.' 'WARN' }
+    }
+
+    while (-not $Process.HasExited) {
+        if ($controlForm) { try { [System.Windows.Forms.Application]::DoEvents() } catch { } }
+
+        if ($script:StopRequest -eq 'SAVE_AND_STOP') {
+            $script:StopRequest = $null
+            try {
+                Invoke-ForcedSaveStop -Process $Process -Token $Token -BaseRevision $script:CurrentCloudRevision -ExpectedTwld $ExpectedTwld
+                break
+            } catch {
+                Write-Fail $_.Exception.Message
+                Write-Log ('Forced save-stop was not completed; server remains online: ' + $_.Exception.ToString()) 'ERROR'
+                if ($controlForm) {
+                    foreach ($control in $controlForm.Controls) {
+                        if ($control -is [System.Windows.Forms.Button]) { $control.Enabled = $true }
+                        if ($control -is [System.Windows.Forms.Label] -and $control.Top -ge 140) { $control.Text = 'Сохранение не подтверждено. Сервер продолжает работать; попробуйте снова.' }
+                    }
+                }
+            }
+        } elseif ($script:StopRequest -eq 'FORCE_NO_SAVE') {
+            $script:StopRequest = $null
+            try {
+                [void](Stop-TModLoaderHard -Process $Process -Reason 'пользователь выбрал аварийное завершение БЕЗ сохранения')
+                $script:ServerStopMode = 'ForceNoSave'
+                Write-Warn 'Сервер закрыт без сохранения. Текущая локальная версия не будет опубликована.'
+                break
+            } catch {
+                Write-Fail $_.Exception.Message
+                Write-Log ('Force no-save stop failed: ' + $_.Exception.ToString()) 'ERROR'
+                if ($controlForm) {
+                    foreach ($control in $controlForm.Controls) {
+                        if ($control -is [System.Windows.Forms.Button]) { $control.Enabled = $true }
+                        if ($control -is [System.Windows.Forms.Label] -and $control.Top -ge 140) { $control.Text = 'Windows не подтвердила завершение процесса. Сервер может оставаться запущенным.' }
+                    }
+                }
+                $script:StopRequest = $null
+            }
+        }
+
+        if ($script:CancelRequested) {
+            $script:CancelRequested = $false
+            if (-not $cancelNoticeShown) {
+                Write-Warn 'Ctrl+C получен. Не закрывайте окно. Для штатной остановки введите exit в консоли сервера.'
+                $cancelNoticeShown = $true
+            }
+        }
+
+        # Passive port detection does not create fake localhost player sessions.
+        if (-not $online -and (Test-LocalTcpPort -Port ([int]$script:Config.ServerPort) -TimeoutMs 700)) {
+            $online = $true
+            $script:ServerWasOnline = $true
+            try {
+                $controlForm = Show-ServerControlWindow -WorldName (Get-SelectedWorldName)
+                Write-Log 'Opened server stop control panel.'
+            } catch {
+                Write-Warn ('Не удалось открыть графическую панель управления сервером: ' + $_.Exception.Message)
+                Write-Warn 'Штатная остановка: введите exit в консоли сервера. Если панель не открылась, не закрывайте окно лаунчера; аварийное завершение через Диспетчер задач не опубликует текущи

@@ -1,0 +1,549 @@
+﻿#requires -Version 5.1
+<#
+Terraria Cloud Launcher
+Windows 10/11 + Windows PowerShell 5.1
+Облачный мир: Google Drive через Apps Script Web App.
+Моды хоста копируются в отдельную серверную папку; выбор хранится отдельно для каждого облачного мира.
+#>
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+
+$script:BaseDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:ConfigPath = Join-Path $script:BaseDir 'config\config.json'
+$script:LogPath = Join-Path $script:BaseDir ('logs\launcher-' + (Get-Date -Format 'yyyy-MM') + '.log')
+$script:Config = $null
+$script:LocalDataRoot = $null
+$script:BackupRoot = $null
+$script:PendingRoot = $null
+$script:ServerLog = $null
+$script:ServerProcess = $null
+$script:CancelRequested = $false
+$script:CancelHandler = $null
+$script:SelectedWorld = $null
+$script:CurrentCloudRevision = 0
+$script:LastCloudWorldState = $null
+$script:ServerConsoleTypeLoaded = $false
+$script:ServerJobAssigned = $false
+$script:ServerWasOnline = $false
+$script:ServerStopMode = 'NotStarted'
+$script:StopRequest = $null
+$script:SafeStopSnapshotManifest = $null
+$script:LastStopWasGraceful = $false
+$script:LastStopWasForced = $false
+$script:ServerControlForm = $null
+$script:AllowServerControlClose = $false
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 } catch { }
+}
+
+function Write-Info { param([string]$Message) Write-Host ('[ИНФО] ' + $Message) -ForegroundColor Cyan; Write-Log $Message 'INFO' }
+function Write-Ok { param([string]$Message) Write-Host ('[ГОТОВО] ' + $Message) -ForegroundColor Green; Write-Log $Message 'OK' }
+function Write-Warn { param([string]$Message) Write-Host ('[ВНИМАНИЕ] ' + $Message) -ForegroundColor Yellow; Write-Log $Message 'WARN' }
+function Write-Fail { param([string]$Message) Write-Host ('[ОШИБКА] ' + $Message) -ForegroundColor Red; Write-Log $Message 'ERROR' }
+
+function Initialize-Launcher {
+    New-Item -ItemType Directory -Path (Join-Path $script:BaseDir 'logs') -Force | Out-Null
+    Write-Log 'Лаунчер запущен. BUILD=2026-11-29.25-UTF8-BOM-PS51-FIX; JSON_SERIALIZER=DOTNET-JAVASCRIPT; JSON_ARRAY_STACK_FLATTEN=ON; SELECTED_MODS_ROUNDTRIP=ON; PROFILE_STRING_REPAIR=KNOWN-FILES-ONLY; MOD_DISCOVERY=CLIENT+STEAMWORKSHOP; SERVER_MODPATH=ISOLATED; ENABLED_JSON=PER_WORLD; MOD_SELECTOR=WINFORMS-DARK-3ACTION; MOD_PROFILE_RUN_ACTION=ON; FORCE_STOP_SAVE=VERIFIED_SNAPSHOT; FORCE_STOP_NOSAVE=ABANDON_NO_UPLOAD; CONTROL_PANEL=WINFORMS; CONSOLE_STREAMS=INHERITED; KILL_ON_CLOSE=ON; NO_LOOPBACK_PROBES=ON'
+    Write-Host '[СБОРКА] 2026-11-29.24 — автоматическая проверка обновлений при каждом запуске.' -ForegroundColor DarkCyan 
+
+    if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
+        $example = Join-Path $script:BaseDir 'config\config.example.json'
+        if (Test-Path -LiteralPath $example) {
+            Copy-Item -LiteralPath $example -Destination $script:ConfigPath
+            Write-Warn 'Создан config\config.json из примера. Сначала настройте адрес Apps Script и API-ключ в этом файле.'
+        }
+        throw 'Не настроен config\config.json. Откройте его, вставьте адрес опубликованного Apps Script и общий API-ключ, затем запустите лаунчер снова.'
+    }
+
+    try {
+        $raw = Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8
+        $script:Config = $raw | ConvertFrom-Json
+    } catch {
+        throw 'Файл config\config.json имеет неверный JSON. Исправьте его по образцу config.example.json.'
+    }
+
+    if ([string]::IsNullOrWhiteSpace([string]$script:Config.WebAppUrl) -or $script:Config.WebAppUrl -like '*PASTE_DEPLOYMENT_ID*') {
+        throw 'В config\config.json не указан адрес опубликованного Google Apps Script.'
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$script:Config.ApiKey) -or $script:Config.ApiKey -like 'PASTE_*' -or $script:Config.ApiKey.Length -lt 32) {
+        throw 'В config\config.json не указан общий API-ключ. Вставьте тот же случайный ключ, который записан в свойствах Apps Script.'
+    }
+    if ([string]$script:Config.DriveFolderId -ne '1Uxr6P2g_Trt9TfMMXOhG0z39gwBJ09Vn') {
+        throw 'ID папки Google Drive в конфигурации не совпадает с ID этого проекта.'
+    }
+    if (-not $script:Config.WorldName) { $script:Config | Add-Member -NotePropertyName WorldName -NotePropertyValue 'лебедев' -Force }
+    if (-not $script:Config.AutosaveCheckpointSeconds) { $script:Config | Add-Member -NotePropertyName AutosaveCheckpointSeconds -NotePropertyValue 90 -Force }
+    if ([int]$script:Config.ServerPort -ne 7777) { throw 'Для этого проекта должен быть указан порт 7777.' }
+
+    $url = $null
+    if (-not [Uri]::TryCreate([string]$script:Config.WebAppUrl, [UriKind]::Absolute, [ref]$url) -or $url.Scheme -ne 'https') {
+        throw 'Адрес Apps Script должен быть корректной HTTPS-ссылкой формата https://script.google.com/macros/s/DEPLOYMENT_ID/exec.'
+    }
+    if ($url.Host -eq 'script.googleusercontent.com' -or $url.AbsolutePath -match '/macros/echo') {
+        throw 'Вы указали ссылку на результат перенаправления Google (googleusercontent/macros/echo), а не адрес Web App. Откройте Apps Script → Развернуть → Управление развертываниями и скопируйте URL веб-приложения, заканчивающийся на /exec.'
+    }
+    if ($url.Host -ne 'script.google.com' -or $url.AbsolutePath -notmatch '^/macros/s/[^/]+/exec/?$') {
+        throw 'Нужен канонический URL веб-приложения: https://script.google.com/macros/s/DEPLOYMENT_ID/exec. Ссылка /dev или googleusercontent/macros/echo не подходит.'
+    }
+
+    $dataDirectory = [Environment]::ExpandEnvironmentVariables([string]$script:Config.LocalDataDirectory)
+    if ([string]::IsNullOrWhiteSpace($dataDirectory)) {
+        $dataDirectory = Join-Path $env:LOCALAPPDATA 'TerrariaCloudLauncher'
+    }
+    $script:LocalDataRoot = $dataDirectory
+    $script:BackupRoot = Join-Path $script:LocalDataRoot 'backups'
+    $script:PendingRoot = Join-Path $script:LocalDataRoot 'pending'
+    $script:RecoveryCandidateRoot = Join-Path $script:LocalDataRoot 'recovery-candidates'
+    New-Item -ItemType Directory -Path $script:LocalDataRoot, $script:BackupRoot, $script:PendingRoot, $script:RecoveryCandidateRoot -Force | Out-Null
+
+    $documentsPath = [Environment]::GetFolderPath('MyDocuments')
+    if ([string]::IsNullOrWhiteSpace($documentsPath)) { $documentsPath = Join-Path $env:USERPROFILE 'Documents' }
+    $script:TmlUserDirectory = Join-Path $documentsPath 'My Games\Terraria\tModLoader'
+    $script:WorldDirectory = Join-Path $script:TmlUserDirectory 'Worlds'
+    $script:ClientModsDirectory = Join-Path $script:TmlUserDirectory 'Mods'
+    $script:HostModProfilesRoot = Join-Path $script:LocalDataRoot 'host-mod-profiles'
+    $script:HostServerDataRoot = Join-Path $script:LocalDataRoot 'server-data'
+    New-Item -ItemType Directory -Path $script:WorldDirectory, $script:HostModProfilesRoot, $script:HostServerDataRoot -Force | Out-Null
+}
+
+function Throw-CloudApiError {
+    param([string]$Code, [string]$Message)
+    $exception = New-Object -TypeName System.Exception -ArgumentList $Message
+    $exception.Data['TclErrorCode'] = $Code
+    throw $exception
+}
+
+function Invoke-CloudApi {
+    param(
+        [Parameter(Mandatory = $true)][string]$Action,
+        [hashtable]$Data = @{},
+        [int]$TimeoutOverride = 0,
+        [int]$MaxAttemptsOverride = 0
+    )
+
+    $payload = [ordered]@{
+        action = $Action
+        apiKey = [string]$script:Config.ApiKey
+        clientVersion = '2026-11-29.20'
+    }
+    foreach ($key in $Data.Keys) { $payload[$key] = $Data[$key] }
+    $json = $payload | ConvertTo-Json -Depth 12 -Compress
+    $body = [Text.Encoding]::UTF8.GetBytes($json)
+    $timeout = if ($TimeoutOverride -gt 0) { $TimeoutOverride } else { [int]$script:Config.RequestTimeoutSeconds }
+    if ($timeout -lt 10) { $timeout = 10 }
+    if ($timeout -gt 480) { $timeout = 480 }
+
+    $maxAttempts = 3
+    if ($MaxAttemptsOverride -gt 0) { $maxAttempts = [math]::Min(3, [math]::Max(1, $MaxAttemptsOverride)) }
+    $result = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri ([string]$script:Config.WebAppUrl) -Method Post `
+                -Body $body -ContentType 'application/json; charset=utf-8' `
+                -TimeoutSec $timeout -MaximumRedirection 10 -UseBasicParsing -ErrorAction Stop
+            try { $result = $response.Content | ConvertFrom-Json -ErrorAction Stop }
+            catch {
+                Write-Log ('Apps Script вернул не JSON для действия ' + $Action + '; HTTP ' + $response.StatusCode) 'ERROR'
+                throw 'Google Apps Script вернул непонятный ответ. Проверьте доступ «Все» и URL веб-приложения /exec.'
+            }
+            if ($result -and $result.errorCode -eq 'SERVER_BUSY' -and $attempt -lt $maxAttempts) {
+                $delay = 2 * $attempt
+                Write-Warn ('Apps Script занят другой операцией (' + $Action + '). Повтор через ' + $delay + ' сек.')
+                Start-Sleep -Seconds $delay
+                continue
+            }
+            break
+        } catch {
+            $statusCode = 0
+            $responseText = ''
+            try {
+                $webResponse = $_.Exception.Response
+                if ($webResponse) {
+                    $statusCode = [int]$webResponse.StatusCode
+                    $reader = New-Object IO.StreamReader($webResponse.GetResponseStream())
+                    try { $responseText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                }
+            } catch { }
+            $retryable = ($statusCode -eq 0 -or $statusCode -eq 408 -or $statusCode -eq 425 -or $statusCode -eq 429 -or $statusCode -ge 500)
+            if (-not $retryable -or $attempt -ge $maxAttempts) {
+                $detail = $_.Exception.Message
+                if ($statusCode -gt 0) { $detail = 'HTTP ' + $statusCode + ': ' + $detail }
+                if ($responseText) {
+                    try {
+                        $httpError = $responseText | ConvertFrom-Json -ErrorAction Stop
+                        if ($httpError.errorCode) { $detail += ' [' + $httpError.errorCode + '] ' + [string]$httpError.message }
+                    } catch { }
+                }
+                Write-Log ('Ошибка HTTP при действии ' + $Action + ' после ' + $attempt + ' попыток: ' + $detail) 'ERROR'
+                throw ('Не удалось выполнить запрос к Google Apps Script (' + $Action + '): ' + $detail + '. Проверенная локальная копия не удалена.')
+            }
+            $delay = @(2,5,10)[$attempt - 1]
+            Write-Warn ('Временный сбой связи с Google (' + $Action + ', попытка ' + $attempt + '/' + $maxAttempts + '). Повтор через ' + $delay + ' сек.')
+            Write-Log ('Transient HTTP error for ' + $Action + '; status=' + $statusCode + '; attempt=' + $attempt + '; ' + $_.Exception.Message) 'WARN'
+            Start-Sleep -Seconds $delay
+        }
+    }
+
+    if (-not $result) { throw 'Google Apps Script не вернул результат запроса.' }
+    if ($result.apiVersion -and [int]$result.apiVersion -lt 5) {
+        Write-Log ('Apps Script API устарел: для аварийного освобождения блокировки требуется версия 5, получена ' + $result.apiVersion) 'WARN'
+    } elseif (-not $result.apiVersion) {
+        Write-Log 'Apps Script не вернул apiVersion. Вероятно, развёрнута старая версия Code.gs.' 'WARN'
+    }
+
+    if (-not $result.ok) {
+        $code = [string]$result.errorCode
+        $message = [string]$result.message
+        Write-Log ('API ' + $Action + ' / ' + $code + ': ' + $message) 'ERROR'
+        switch ($code) {
+            'UNAUTHORIZED' { throw 'Ключ доступа не совпадает. Сверьте API_KEY в Apps Script и config.json.' }
+            'WORLD_BUSY' { throw $message }
+            'SERVER_BUSY' { throw 'Google Apps Script занят другой операцией. Повторите попытку через несколько секунд; локальные снимки сохранены.' }
+            'WORLD_EXISTS' { throw $message }
+            'WORLD_NOT_FOUND' { throw $message }
+            'INVALID_WORLD_NAME' { throw $message }
+            'REVISION_CONFLICT' { throw $message }
+            'LEASE_EXPIRED' { Throw-CloudApiError -Code $code -Message 'Срок блокировки истёк. Сервер должен немедленно остановиться. Сохранённая локальная копия не будет автоматически перезаписана.' }
+            'LOCK_NOT_OWNED' { Throw-CloudApiError -Code $code -Message 'Блокировка принадлежит другому хосту или уже истекла. Публикация отменена.' }
+            'WORLD_NOT_READY' { throw 'Облачный каталог не инициализирован. Используйте загрузку мира или инструкцию владельца.' }
+            'UNKNOWN_ACTION' {
+                if ($Action -eq 'getDownloadLinks') { throw 'Опубликованный Apps Script не поддерживает getDownloadLinks. Лаунчер попробует резервное скачивание; для прямого скачивания обновите Code.gs и разверните новую версию.' }
+                if ($Action -eq 'abandon') { throw 'Опубликованный Apps Script не поддерживает безопасное освобождение блокировки без публикации. Обновите Code.gs до API v5 и разверните новую версию.' }
+                throw $message
+            }
+            'DUPLICATE_WORLD_FILES' { throw $message }
+            'DUPLICATE_TWLD_FILES' { throw $message }
+            'DRIVE_CHECKSUM_MISMATCH' { throw 'Контрольная сумма мира в Google Drive не совпала. Сервер не запущен.' }
+            'WORLD_CHECKSUM_MISMATCH' { throw 'Контрольная сумма локального мира не прошла проверку. Облачный мир не изменён.' }
+            'INVALID_WORLD_FILE' { throw 'Файл не прошёл проверку формата Terraria. Облачный мир не изменён.' }
+            'PUBLISH_REQUIRED' { throw 'Google Drive не подтвердил публикацию. Блокировка сохранена до истечения срока.' }
+            'PAYLOAD_TOO_LARGE' { throw 'Пакет мира слишком большой для текущего API. Локальная копия сохранена.' }
+            default { throw $message }
+        }
+    }
+    return $result
+}
+
+function Get-CloudWorlds {
+    $result = Invoke-CloudApi -Action 'listWorlds'
+    return @($result.worlds)
+}
+
+function Get-CloudState {
+    param([Parameter(Mandatory = $true)][string]$WorldId)
+    return Invoke-CloudApi -Action 'getState' -Data @{ worldId = $WorldId }
+}
+
+function Get-SelectedWorldName {
+    if ($script:SelectedWorld -and $script:SelectedWorld.name) { return [string]$script:SelectedWorld.name }
+    return [string]$script:Config.WorldName
+}
+
+function Get-SelectedWorldId {
+    if (-not $script:SelectedWorld -or -not $script:SelectedWorld.id) { throw 'Сначала выберите мир из облачного списка.' }
+    return [string]$script:SelectedWorld.id
+}
+
+function Get-WorldFilePath {
+    $name = Get-SelectedWorldName
+    return Join-Path $script:WorldDirectory ($name + '.wld')
+}
+
+function Get-TwldFilePath {
+    $name = Get-SelectedWorldName
+    return Join-Path $script:WorldDirectory ($name + '.twld')
+}
+
+function Select-CloudWorld {
+    param([string]$Prompt = 'Выберите облачный мир для запуска')
+    $worlds = @(Get-CloudWorlds)
+    if ($worlds.Count -eq 0) {
+        Write-Warn 'В облачном каталоге пока нет миров. Сначала выберите пункт загрузки мира с компьютера.'
+        return $null
+    }
+    Write-Host ''
+    Write-Host $Prompt -ForegroundColor Cyan
+    for ($i = 0; $i -lt $worlds.Count; $i++) {
+        $w = $worlds[$i]
+        $status = if ($w.serverOnline) { 'СЕРВЕР РАБОТАЕТ' } elseif ($w.serverBusy) { 'ЗАНЯТ / ЗАПУСК' } else { 'свободен' }
+        Write-Host ('  [{0}] {1} | ревизия {2} | {3}' -f ($i + 1), $w.name, $w.revision, $status)
+    }
+    Write-Host '  [0] Назад'
+    $answer = Read-Host 'Номер мира'
+    if ($answer -eq '0') { return $null }
+    $index = -1
+    if (-not [int]::TryParse($answer, [ref]$index) -or $index -lt 1 -or $index -gt $worlds.Count) {
+        Write-Warn 'Некорректный номер мира.'
+        return $null
+    }
+    $script:SelectedWorld = $worlds[$index - 1]
+    $script:CurrentCloudRevision = [int]$script:SelectedWorld.revision
+    $script:LastCloudWorldState = $null
+    return $script:SelectedWorld
+}
+
+function Get-Sha256Hex {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-Sha256Bytes {
+    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Copy-VerifiedFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    $sourceItem = Get-Item -LiteralPath $Source
+    $destinationItem = Get-Item -LiteralPath $Destination
+    if ($sourceItem.Length -ne $destinationItem.Length -or (Get-Sha256Hex -Path $Source) -ne (Get-Sha256Hex -Path $Destination)) {
+        throw ('Проверка резервной копии не пройдена: ' + $Destination)
+    }
+    return $Destination
+}
+
+function Test-TerrariaWorldFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'Файл мира .wld не найден.' }
+    $item = Get-Item -LiteralPath $Path
+    if ($item.Length -lt 1024) { throw 'Файл .wld слишком мал и похож на повреждённый.' }
+    if ($item.Length -gt [int64]$script:Config.MaxTotalWorldBytes) { throw 'Файл мира превышает установленный лимит размера.' }
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        $header = New-Object byte[] 24
+        $read = 0
+        while ($read -lt $header.Length) {
+            $count = $stream.Read($header, $read, $header.Length - $read)
+            if ($count -le 0) { break }
+            $read += $count
+        }
+    } finally { $stream.Dispose() }
+    if ($read -lt 24) { throw ('Файл .wld слишком короткий: прочитано ' + $read + ' байт заголовка.') }
+    $version = [BitConverter]::ToInt32($header, 0)
+    $hex = ([BitConverter]::ToString($header)).ToLowerInvariant()
+    if ($version -lt 135 -or $version -gt 10000) { throw ('Неизвестная версия формата мира: ' + $version + '. HEX=' + $hex) }
+    $offset = -1
+    if ([Text.Encoding]::ASCII.GetString($header, 4, 7) -ceq 'relogic') { $offset = 11 }
+    elseif ($header[4] -eq 7 -and [Text.Encoding]::ASCII.GetString($header, 5, 7) -ceq 'relogic') { $offset = 12 }
+    if ($offset -lt 0) { throw ('Не распознана сигнатура Re-Logic. Версия=' + $version + '; первые 24 байта=' + $hex) }
+    if ([int]$header[$offset] -ne 2) { throw ('Файл Re-Logic имеет тип ' + [int]$header[$offset] + ', ожидался тип мира 2. HEX=' + $hex) }
+    if ($read -lt ($offset + 13)) { throw 'Заголовок мира обрезан.' }
+    return $true
+}
+
+
+function Test-AllowedDriveDownloadUri {
+    param([Parameter(Mandatory = $true)][Uri]$Uri)
+    if ($Uri.Scheme -ne 'https') { return $false }
+    $hostName = $Uri.DnsSafeHost.ToLowerInvariant()
+    return ($hostName -eq 'drive.google.com' -or
+        $hostName -eq 'drive.usercontent.google.com' -or
+        $hostName -eq 'usercontent.google.com' -or
+        $hostName.EndsWith('.googleusercontent.com'))
+}
+
+function Invoke-DriveDirectDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Url,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][long]$ExpectedSize
+    )
+
+    $currentUri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$currentUri) -or
+        -not (Test-AllowedDriveDownloadUri -Uri $currentUri)) {
+        throw 'Google Drive вернул недопустимый адрес скачивания. Загрузка остановлена.'
+    }
+
+    $maxRedirects = 10
+    for ($hop = 0; $hop -le $maxRedirects; $hop++) {
+        $request = [Net.HttpWebRequest]::Create($currentUri)
+        $request.Method = 'GET'
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = [Math]::Max(30000, ([int]$script:Config.RequestTimeoutSeconds * 1000))
+        $request.ReadWriteTimeout = [Math]::Max(30000, ([int]$script:Config.RequestTimeoutSeconds * 1000))
+        $request.UserAgent = 'TerrariaCloudLauncher/2.0 (Windows PowerShell)'
+        $request.Accept = '*/*'
+        $request.KeepAlive = $true
+
+        $response = $null
+        try {
+            $response = [Net.HttpWebResponse]$request.GetResponse()
+        } catch [Net.WebException] {
+            if ($_.Exception.Response) { $response = [Net.HttpWebResponse]$_.Exception.Response }
+            else { throw ('Не удалось скачать файл напрямую из Google Drive: ' + $_.Exception.Message) }
+        }
+
+        try {
+            $status = [int]$response.StatusCode
+            if ($status -in 301,302,303,307,308) {
+                $location = [string]$response.Headers['Location']
+                if ([string]::IsNullOrWhiteSpace($location)) { throw 'Google Drive вернул редирект без адреса.' }
+                $nextUri = [Uri]::new($currentUri, $location)
+                if (-not (Test-AllowedDriveDownloadUri -Uri $nextUri)) {
+                    throw ('Google Drive перенаправил скачивание на неожиданный домен: ' + $nextUri.DnsSafeHost)
+                }
+                $currentUri = $nextUri
+                continue
+            }
+            if ($status -ne 200) { throw ('Google Drive вернул HTTP ' + $status + '.') }
+
+            $contentType = [string]$response.ContentType
+            if ($contentType -match '(?i)text/html|application/xhtml|text/plain') {
+                throw 'Вместо бинарного мира Google Drive вернул HTML/текстовую страницу. Проверьте доступ «Все, у кого есть ссылка».'
+            }
+            if ($response.ContentLength -ge 0 -and [long]$response.ContentLength -ne $ExpectedSize) {
+                throw ('Размер ответа Google Drive не совпал: ожидалось ' + $ExpectedSize + ', получено ' + $response.ContentLength + ' байт.')
+            }
+
+            $inputStream = $response.GetResponseStream()
+            $outputStream = [IO.File]::Open($Destination, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $buffer = New-Object byte[] (1024 * 1024)
+                while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $outputStream.Write($buffer, 0, $read)
+                }
+                $outputStream.Flush()
+            } finally {
+                $outputStream.Dispose()
+                $inputStream.Dispose()
+            }
+            $actual = (Get-Item -LiteralPath $Destination).Length
+            if ($actual -ne $ExpectedSize) {
+                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+                throw ('Загружен неполный файл: ожидалось ' + $ExpectedSize + ', получено ' + $actual + ' байт.')
+            }
+            Write-Log ('Прямая загрузка Drive завершена: ' + $actual + ' байт, узел=' + $currentUri.DnsSafeHost + ', Content-Type=' + $contentType)
+            return
+        } finally {
+            if ($response) { $response.Dispose() }
+        }
+    }
+    throw 'Google Drive превысил допустимое число перенаправлений.'
+}
+
+function Backup-ExistingWorldPair {
+    param([string]$Reason = 'before-session')
+    $wld = Get-WorldFilePath
+    $twld = Get-TwldFilePath
+    $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $folder = Join-Path $script:BackupRoot ($timestamp + '_' + $Reason)
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $copied = $false
+    $baseName = Get-SelectedWorldName
+    if (Test-Path -LiteralPath $wld) {
+        Copy-VerifiedFile -Source $wld -Destination (Join-Path $folder ($baseName + '.wld')) | Out-Null
+        $copied = $true
+    }
+    if (Test-Path -LiteralPath $twld) {
+        Copy-VerifiedFile -Source $twld -Destination (Join-Path $folder ($baseName + '.twld')) | Out-Null
+        $copied = $true
+    }
+    if (-not $copied) {
+        Remove-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+    Write-Log ('Резервная копия локальной пары создана: ' + $folder)
+    return $folder
+}
+
+function Install-DownloadedWorldPair {
+    param(
+        [Parameter(Mandatory = $true)][byte[]]$WldBytes,
+        [byte[]]$TwldBytes,
+        [Parameter(Mandatory = $true)][string]$ExpectedWldSha,
+        [string]$ExpectedTwldSha
+    )
+
+    $oldBackup = Backup-ExistingWorldPair 'before-cloud-download'
+    $stage = Join-Path $script:WorldDirectory ('.cloud-stage-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    $baseName = Get-SelectedWorldName
+    $wldName = $baseName + '.wld'
+    $twldName = $baseName + '.twld'
+    $stageWld = Join-Path $stage $wldName
+    $stageTwld = Join-Path $stage $twldName
+    $finalWld = Get-WorldFilePath
+    $finalTwld = Get-TwldFilePath
+    $rollback = Join-Path $stage 'rollback'
+    New-Item -ItemType Directory -Path $rollback -Force | Out-Null
+
+    try {
+        [IO.File]::WriteAllBytes($stageWld, $WldBytes)
+        if ((Get-Sha256Hex $stageWld) -ne $ExpectedWldSha.ToLowerInvariant()) { throw 'Контрольная сумма скачанного .wld не совпала.' }
+        Test-TerrariaWorldFile -Path $stageWld | Out-Null
+        if ($TwldBytes) {
+            [IO.File]::WriteAllBytes($stageTwld, $TwldBytes)
+            if ((Get-Sha256Hex $stageTwld) -ne $ExpectedTwldSha.ToLowerInvariant()) { throw 'Контрольная сумма скачанного .twld не совпала.' }
+        }
+
+        $hadWld = Test-Path -LiteralPath $finalWld
+        $hadTwld = Test-Path -LiteralPath $finalTwld
+        if ($hadWld) { Copy-Item -LiteralPath $finalWld -Destination (Join-Path $rollback $wldName) -Force }
+        if ($hadTwld) { Copy-Item -LiteralPath $finalTwld -Destination (Join-Path $rollback $twldName) -Force }
+
+        try {
+            Move-Item -LiteralPath $stageWld -Destination $finalWld -Force
+            if ($TwldBytes) {
+                Move-Item -LiteralPath $stageTwld -Destination $finalTwld -Force
+            } elseif (Test-Path -LiteralPath $finalTwld) {
+                Remove-Item -LiteralPath $finalTwld -Force
+            }
+            if ((Get-Sha256Hex -Path $finalWld) -ne $ExpectedWldSha.ToLowerInvariant()) { throw 'Проверка установленного .wld не пройдена.' }
+            if ($TwldBytes) {
+                if ((Get-Sha256Hex -Path $finalTwld) -ne $ExpectedTwldSha.ToLowerInvariant()) { throw 'Проверка установленного .twld не пройдена.' }
+            } elseif (Test-Path -LiteralPath $finalTwld) {
+                throw 'Старый .twld не удалось удалить перед запуском.'
+            }
+        } catch {
+            if (Test-Path -LiteralPath (Join-Path $rollback $wldName)) {
+                Copy-VerifiedFile -Source (Join-Path $rollback $wldName) -Destination $finalWld | Out-Null
+            } elseif (Test-Path -LiteralPath $finalWld) {
+                Remove-Item -LiteralPath $finalWld -Force
+            }
+            if (Test-Path -LiteralPath (Join-Path $rollback $twldName)) {
+                Copy-VerifiedFile -Source (Join-Path $rollback $twldName) -Destination $finalTwld | Out-Null
+            } elseif (Test-Path -LiteralPath $finalTwld) {
+                Remove-Item -LiteralPath $finalTwld -Force
+            }
+            throw
+        }
+        Write-Log ('Облачная пара установлена в ' + $script:WorldDirectory + '; предыдущая копия: ' + $oldBackup)
+    } finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-LocalIPv4 {
+    try {
+        $configs = @(Get-NetIPConfiguration -ErrorAction Stop | Where-Object {
+            $_.IPv4Address -and $_.NetAdapter.Status -eq 'Up' -and $_.IPv4DefaultGateway
+        })
+        $candidates = @()
+        foreach ($cfg in $configs) {
+            foreach ($entry in @($cfg.IPv4Address)) {
+                $ip = [string]$entry.IPAddress
+                if ($ip -match '^127\.' -or $ip -match '^169\.254\.' -or $ip -eq '0.0.0.0') { continue }
+                $priority = 5
+                if ($ip -match '^192\.168\.' -or $ip -match '^10\.' -or $ip -match '^172\.(1[6-9]|2[0-9]|3[01])\.') { $priority = 0 }
+                elseif ($ip -match '^26\.') { $priority = 20 } # Radmin VPN; only fallback, never preferred over home LAN.
+                $candidates += [pscustomobject]@{ IP = $ip; Priority = $priority; Metric = [int]$cfg.NetAdapter.InterfaceMetric }
+            }
+        }
+        $selected = $candidates | Sort-Object Priority, Metric | Select-Object -First 1
+        if ($selected) { return [string]$selected.IP }
+    } catch { Write-Log ('Get-NetIPConfiguration: ' + $_.Exception.Message) 'WARN' }
+    try {
+        $fallback = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
+            $_.AddressState -eq 'Preferred' -and $_.IP

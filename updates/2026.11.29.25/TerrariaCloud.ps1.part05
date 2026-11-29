@@ -1,0 +1,499 @@
+е изменения.'
+                Write-Log ('Server control window unavailable: ' + $_.Exception.ToString()) 'WARN'
+            }
+            $nextPortCheck = [DateTime]::UtcNow.AddSeconds(5)
+            $nextCheckpoint = [DateTime]::UtcNow.AddSeconds($checkpointSeconds)
+            Write-Ok ('Сервер слушает порт ' + $script:Config.ServerPort + '. Регистрирую его в облаке...')
+            try {
+                $hb = Send-Heartbeat -Token $Token -PublicIp $PublicIp -LocalIp $LocalIp -ServerStarted $true
+                if ($hb.leaseUntil) { $leaseUntilUtc = [DateTime]::Parse([string]$hb.leaseUntil).ToUniversalTime() }
+                $heartbeatFailures = 0
+                $nextHeartbeat = [DateTime]::UtcNow.AddSeconds($heartbeatSeconds)
+                Write-Ok 'Сервер зарегистрирован в облаке.'
+            } catch {
+                $cloudCode = [string]$_.Exception.Data['TclErrorCode']
+                if ($cloudCode -in @('LEASE_EXPIRED', 'LOCK_NOT_OWNED')) {
+                    Write-Fail 'Облачная блокировка потеряна. Останавливаю сервер.'
+                    Stop-TModLoaderProcess -Process $Process -Reason 'потеря блокировки' -GraceSeconds 30 | Out-Null
+                    $script:ServerStopMode = $(if ($script:LastStopWasGraceful) { 'SafetyGraceful' } else { 'SafetyForced' })
+                    break
+                }
+                $heartbeatFailures++
+                $nextHeartbeat = [DateTime]::UtcNow.AddSeconds(15)
+                Write-Warn ('Сервер слушает порт, но первый heartbeat не прошёл. Повторю автоматически; до истечения блокировки около ' + [math]::Max(0,[int]($leaseUntilUtc-[DateTime]::UtcNow).TotalSeconds) + ' сек.')
+                Write-Log ('Initial heartbeat failed: ' + $_.Exception.ToString()) 'WARN'
+            }
+        }
+
+        if ($online -and [DateTime]::UtcNow -ge $nextHeartbeat -and -not $Process.HasExited) {
+            try {
+                $hb = Send-Heartbeat -Token $Token -PublicIp $PublicIp -LocalIp $LocalIp -ServerStarted $true
+                if ($hb.leaseUntil) { $leaseUntilUtc = [DateTime]::Parse([string]$hb.leaseUntil).ToUniversalTime() }
+                $heartbeatFailures = 0
+                $nextHeartbeat = [DateTime]::UtcNow.AddSeconds($heartbeatSeconds)
+                Write-Log 'Heartbeat успешно продлил облачную блокировку.'
+            } catch {
+                $cloudCode = [string]$_.Exception.Data['TclErrorCode']
+                if ($cloudCode -in @('LEASE_EXPIRED', 'LOCK_NOT_OWNED')) {
+                    Write-Fail 'Google подтвердил, что блокировка истекла или принадлежит другому хосту. Останавливаю сервер.'
+                    Stop-TModLoaderProcess -Process $Process -Reason 'потеря блокировки' -GraceSeconds 30 | Out-Null
+                    $script:ServerStopMode = $(if ($script:LastStopWasGraceful) { 'SafetyGraceful' } else { 'SafetyForced' })
+                    break
+                }
+                $heartbeatFailures++
+                $secondsLeft = [int]($leaseUntilUtc - [DateTime]::UtcNow).TotalSeconds
+                Write-Warn ('Heartbeat не прошёл (' + $heartbeatFailures + '). Сервер продолжает работу; до безопасного предела аренды около ' + [math]::Max(0,$secondsLeft) + ' сек.')
+                Write-Log ('Heartbeat failed; failureCount=' + $heartbeatFailures + '; leaseUntil=' + $leaseUntilUtc.ToString('o') + '; ' + $_.Exception.ToString()) 'WARN'
+                if ([DateTime]::UtcNow.AddSeconds($leaseSafetyMarginSeconds) -ge $leaseUntilUtc) {
+                    Write-Fail 'Связь с облаком не восстановилась, а аренда скоро истечёт. Останавливаю сервер заранее.'
+                    Stop-TModLoaderProcess -Process $Process -Reason 'аренда скоро истечёт из-за потери связи' -GraceSeconds 45 | Out-Null
+                    $script:ServerStopMode = $(if ($script:LastStopWasGraceful) { 'SafetyGraceful' } else { 'SafetyForced' })
+                    break
+                }
+                $nextHeartbeat = [DateTime]::UtcNow.AddSeconds(15)
+            }
+        }
+
+        if ($online -and [DateTime]::UtcNow -ge $nextCheckpoint -and -not $Process.HasExited) {
+            $script:CurrentCloudRevision = Invoke-CloudAutosaveCheckpoint -Token $Token -BaseRevision $script:CurrentCloudRevision -ExpectedTwld $ExpectedTwld
+            $nextCheckpoint = [DateTime]::UtcNow.AddSeconds($checkpointSeconds)
+            $nextHeartbeat = [DateTime]::UtcNow.AddSeconds(5)
+        }
+
+        if ($online -and [DateTime]::UtcNow -ge $nextPortCheck -and -not $Process.HasExited) {
+            if (Test-LocalTcpPort -Port ([int]$script:Config.ServerPort) -TimeoutMs 700) { $closedPortChecks = 0 }
+            else {
+                $closedPortChecks++
+                Write-Log ('Порт ' + $script:Config.ServerPort + ' не обнаружен при пассивной проверке (' + $closedPortChecks + '/3).') 'WARN'
+                if ($closedPortChecks -ge 3) {
+                    Write-Warn 'Локальный порт сервера перестал слушать. Отправляю exit для сохранения.'
+                    Stop-TModLoaderProcess -Process $Process -Reason 'порт перестал слушать' -GraceSeconds 45 | Out-Null
+                    $script:ServerStopMode = $(if ($script:LastStopWasGraceful) { 'SafetyGraceful' } else { 'SafetyForced' })
+                    break
+                }
+            }
+            $nextPortCheck = [DateTime]::UtcNow.AddSeconds(5)
+        }
+
+        if (-not $online -and [DateTime]::UtcNow -ge $startupDeadline) {
+            Write-Warn 'Сервер не открыл TCP-порт за 5 минут. Останавливаю запуск.'
+            Stop-TModLoaderProcess -Process $Process -Reason 'тайм-аут запуска' -GraceSeconds 30 | Out-Null
+            $script:ServerStopMode = $(if ($script:LastStopWasGraceful) { 'SafetyGraceful' } else { 'SafetyForced' })
+            break
+        }
+        [void]$Process.WaitForExit(1000)
+    }
+
+    try { $Process.WaitForExit() } catch { }
+    try { $exitCode = [int]$Process.ExitCode } catch { $exitCode = -1 }
+    if ($controlForm) { Close-ServerControlWindow }
+    if (-not $online) { throw ('tModLoader завершился до открытия TCP-порта ' + $script:Config.ServerPort + ' (код ' + $exitCode + '). Мир не публиковался автоматически.') }
+    if ($script:ServerStopMode -eq 'Running') {
+        if ($exitCode -eq 0) { $script:ServerStopMode = 'NormalExit' }
+        else { $script:ServerStopMode = 'UnexpectedExit' }
+    }
+    Write-Log ('Server exit classification: mode=' + $script:ServerStopMode + '; exitCode=' + $exitCode)
+    return $exitCode
+}
+
+function New-PendingSnapshot {
+    param(
+        [Parameter(Mandatory = $true)][string]$Token,
+        [Parameter(Mandatory = $true)][int]$BaseRevision,
+        [Parameter(Mandatory = $true)][string]$WorldPath,
+        [string]$TwldPath,
+        [bool]$ExpectedTwld,
+        [string]$UploadId,
+        [bool]$Checkpoint = $false
+    )
+    $worldName = Get-SelectedWorldName
+    $worldId = Get-SelectedWorldId
+    if (-not (Test-Path -LiteralPath $WorldPath -PathType Leaf)) { throw ('После сохранения не найден файл ' + $worldName + '.wld. Предыдущая резервная копия сохранена.') }
+    Test-TerrariaWorldFile -Path $WorldPath | Out-Null
+    if ($ExpectedTwld -and (-not $TwldPath -or -not (Test-Path -LiteralPath $TwldPath -PathType Leaf))) {
+        throw 'До запуска у мира был .twld, но сейчас он отсутствует. Публикация отменена.'
+    }
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $id = [Guid]::NewGuid().ToString('N')
+    $pendingWld = Join-Path $script:PendingRoot ($stamp + '_' + $id + '_' + $worldName + '.wld')
+    $pendingTwld = $null
+    Copy-VerifiedFile -Source $WorldPath -Destination $pendingWld | Out-Null
+    if ($TwldPath -and (Test-Path -LiteralPath $TwldPath -PathType Leaf)) {
+        $pendingTwld = Join-Path $script:PendingRoot ($stamp + '_' + $id + '_' + $worldName + '.twld')
+        Copy-VerifiedFile -Source $TwldPath -Destination $pendingTwld | Out-Null
+    }
+    $manifestPath = Join-Path $script:PendingRoot ($stamp + '_' + $id + '.json')
+    $manifest = [ordered]@{
+        createdAt = (Get-Date).ToString('o')
+        baseRevision = $BaseRevision
+        token = $Token
+        uploadId = $(if ($UploadId) { $UploadId } else { [Guid]::NewGuid().ToString('N') })
+        worldId = $worldId
+        worldName = $worldName
+        worldPath = $pendingWld
+        twldPath = $pendingTwld
+        expectedTwld = $ExpectedTwld
+        checkpoint = $Checkpoint
+        wldSha256 = (Get-Sha256Hex -Path $pendingWld)
+        twldSha256 = $(if ($pendingTwld) { Get-Sha256Hex -Path $pendingTwld } else { $null })
+        folderId = [string]$script:Config.DriveFolderId
+    }
+    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    Write-Log ('Создана отложенная копия мира ' + $worldName + ': ' + $manifestPath)
+    return $manifestPath
+}
+
+function Publish-PendingManifest {
+    param([Parameter(Mandatory = $true)][string]$ManifestPath)
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$manifest.folderId -ne [string]$script:Config.DriveFolderId) { throw 'Резервная копия создана для другой папки Google Drive.' }
+    if (-not (Test-Path -LiteralPath ([string]$manifest.worldPath) -PathType Leaf)) { throw 'Локальная копия мира для публикации не найдена.' }
+    Test-TerrariaWorldFile -Path ([string]$manifest.worldPath) | Out-Null
+    $wldBytes = [IO.File]::ReadAllBytes([string]$manifest.worldPath)
+    $wldHash = Get-Sha256Hex ([string]$manifest.worldPath)
+    if ($wldHash -ne [string]$manifest.wldSha256) { throw 'Сохранённая копия .wld изменилась после создания задания.' }
+    $twldBytes = $null; $twldHash = $null
+    if ($manifest.twldPath) {
+        if (-not (Test-Path -LiteralPath ([string]$manifest.twldPath) -PathType Leaf)) { throw 'Файл .twld из резервной копии не найден.' }
+        $twldBytes = [IO.File]::ReadAllBytes([string]$manifest.twldPath)
+        $twldHash = Get-Sha256Hex ([string]$manifest.twldPath)
+        if ($twldHash -ne [string]$manifest.twldSha256) { throw 'Сохранённый файл .twld изменился после создания задания.' }
+    }
+    $totalBytes = $wldBytes.Length + $(if ($twldBytes) { $twldBytes.Length } else { 0 })
+    if ($totalBytes -gt [int]$script:Config.MaxTotalWorldBytes) { throw 'Общий размер .wld и .twld превышает лимит из config.json.' }
+    $result = Invoke-CloudApi -Action 'upload' -Data @{
+        worldId = [string]$manifest.worldId
+        token = [string]$manifest.token
+        baseRevision = [int]$manifest.baseRevision
+        uploadId = [string]$manifest.uploadId
+        wldBase64 = [Convert]::ToBase64String($wldBytes)
+        wldSize = $wldBytes.Length
+        wldSha256 = $wldHash
+        twldBase64 = $(if ($twldBytes) { [Convert]::ToBase64String($twldBytes) } else { $null })
+        twldSize = $(if ($twldBytes) { $twldBytes.Length } else { 0 })
+        twldSha256 = $twldHash
+    }
+    $publishedRevision = [int]$result.revision
+    $script:CurrentCloudRevision = $publishedRevision
+    if ($script:SelectedWorld -and [string]$script:SelectedWorld.id -eq [string]$manifest.worldId) {
+        $script:SelectedWorld.revision = $publishedRevision
+        $script:SelectedWorld.wldSha256 = $wldHash
+        $script:SelectedWorld.twldSha256 = $twldHash
+    }
+    if ($manifest.checkpoint -eq $true) {
+        Remove-PendingFiles -ManifestPath $ManifestPath -Manifest $manifest
+        Write-Ok ('Контрольная копия мира «' + $manifest.worldName + '» опубликована в Google Drive. Ревизия: ' + $publishedRevision + '. Блокировка продолжает действовать.')
+        return $publishedRevision
+    }
+    $released = $false
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            Invoke-CloudApi -Action 'release' -Data @{ worldId = [string]$manifest.worldId; token = [string]$manifest.token; uploadId = [string]$manifest.uploadId } | Out-Null
+            $released = $true; break
+        } catch {
+            Write-Log ('Не удалось освободить блокировку после публикации, попытка ' + $attempt + ': ' + $_.Exception.Message) 'WARN'
+            Start-Sleep -Seconds 2
+        }
+    }
+    if ($released) {
+        Remove-PendingFiles -ManifestPath $ManifestPath -Manifest $manifest
+        Write-Ok ('Мир «' + $manifest.worldName + '» опубликован. Ревизия: ' + $publishedRevision + '. Блокировка освобождена.')
+    } else {
+        Write-Warn ('Мир опубликован (ревизия ' + $publishedRevision + '), но подтвердить снятие блокировки не удалось. Она истечёт автоматически.')
+        Remove-PendingFiles -ManifestPath $ManifestPath -Manifest $manifest
+    }
+    if ($result.warning) { Write-Warn ([string]$result.warning) }
+    return $publishedRevision
+}
+
+function Convert-VerifiedCheckpointToFinal {
+    param([Parameter(Mandatory = $true)][string]$ManifestPath)
+    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) { throw 'Проверенная копия после save не найдена.' }
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($manifest.checkpoint -ne $true) { throw 'Указанный снимок не является контрольной копией.' }
+    if (-not (Test-Path -LiteralPath ([string]$manifest.worldPath) -PathType Leaf)) { throw 'Файл проверенной копии .wld отсутствует.' }
+    if ((Get-Sha256Hex -Path ([string]$manifest.worldPath)) -ne [string]$manifest.wldSha256) { throw 'Проверенная копия .wld изменилась.' }
+    if ($manifest.twldPath) {
+        if (-not (Test-Path -LiteralPath ([string]$manifest.twldPath) -PathType Leaf)) { throw 'Файл проверенной копии .twld отсутствует.' }
+        if ((Get-Sha256Hex -Path ([string]$manifest.twldPath)) -ne [string]$manifest.twldSha256) { throw 'Проверенная копия .twld изменилась.' }
+    }
+    $manifest.checkpoint = $false
+    $manifest.uploadId = [Guid]::NewGuid().ToString('N')
+    $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
+    return $ManifestPath
+}
+
+function Remove-SessionPendingCheckpoints {
+    param([string]$WorldId, [string]$Token, [string]$ExceptManifest = '')
+    foreach ($file in @(Get-ChildItem -LiteralPath $script:PendingRoot -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        if ($ExceptManifest -and $file.FullName -eq $ExceptManifest) { continue }
+        try {
+            $m = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($m.checkpoint -eq $true -and [string]$m.worldId -eq $WorldId -and [string]$m.token -eq $Token) {
+                Remove-PendingFiles -ManifestPath $file.FullName -Manifest $m
+            }
+        } catch { Write-Log ('Не удалось очистить устаревшую контрольную копию: ' + $file.FullName + '; ' + $_.Exception.Message) 'WARN' }
+    }
+}
+
+function Remove-PendingFiles {
+    param([string]$ManifestPath, $Manifest)
+    foreach ($path in @([string]$Manifest.worldPath, [string]$Manifest.twldPath, $ManifestPath)) {
+        if ($path -and (Test-Path -LiteralPath $path)) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Save-FinalLocalBackup {
+    $wld = Get-WorldFilePath; $twld = Get-TwldFilePath; $baseName = Get-SelectedWorldName
+    if (-not (Test-Path -LiteralPath $wld)) { throw 'Файл мира не найден после завершения сервера.' }
+    Test-TerrariaWorldFile -Path $wld | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $folder = Join-Path $script:BackupRoot ($stamp + '_after-session_' + $baseName)
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    Copy-VerifiedFile -Source $wld -Destination (Join-Path $folder ($baseName + '.wld')) | Out-Null
+    if (Test-Path -LiteralPath $twld) { Copy-VerifiedFile -Source $twld -Destination (Join-Path $folder ($baseName + '.twld')) | Out-Null }
+    Write-Log ('Итоговая локальная резервная копия сохранена: ' + $folder)
+}
+
+function Get-SelectedCloudWorld {
+    param([string]$Prompt = 'Выберите облачный мир')
+    $selected = Select-CloudWorld -Prompt $Prompt
+    if (-not $selected) { return $null }
+    return $selected
+}
+
+function Import-LocalWorldToCloud {
+    $files = @(Get-ChildItem -LiteralPath $script:WorldDirectory -Filter '*.wld' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($files.Count -eq 0) {
+        Write-Warn ('В папке миров tModLoader не найдено файлов .wld: ' + $script:WorldDirectory)
+        Write-Host 'Сначала скопируйте или создайте мир в Terraria → Worlds.'
+        return
+    }
+    Write-Host ''
+    Write-Host 'ВЫБЕРИТЕ ЛОКАЛЬНЫЙ МИР ДЛЯ ЗАГРУЗКИ В GOOGLE DRIVE' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $files.Count; $i++) {
+        $mb = [math]::Round($files[$i].Length / 1MB, 2)
+        Write-Host ('  [{0}] {1} ({2} МБ)' -f ($i + 1), $files[$i].Name, $mb)
+    }
+    Write-Host '  [0] Назад'
+    $answer = Read-Host 'Номер локального мира'
+    if ($answer -eq '0') { return }
+    $index = -1
+    if (-not [int]::TryParse($answer, [ref]$index) -or $index -lt 1 -or $index -gt $files.Count) {
+        Write-Warn 'Некорректный номер мира.'; return
+    }
+    $wldFile = $files[$index - 1]
+    $worldName = [IO.Path]::GetFileNameWithoutExtension($wldFile.Name)
+    $twldFile = Join-Path $script:WorldDirectory ($worldName + '.twld')
+    try {
+        Test-TerrariaWorldFile -Path $wldFile.FullName | Out-Null
+        $fileBefore = Get-Item -LiteralPath $wldFile.FullName
+        Start-Sleep -Milliseconds 1200
+        $fileAfter = Get-Item -LiteralPath $wldFile.FullName
+        if ($fileBefore.Length -ne $fileAfter.Length -or $fileBefore.LastWriteTimeUtc.Ticks -ne $fileAfter.LastWriteTimeUtc.Ticks) {
+            throw 'Локальный мир сейчас изменяется. Закройте Terraria/tModLoader и повторите загрузку.'
+        }
+        $wldBytes = [IO.File]::ReadAllBytes($wldFile.FullName)
+        $twldBytes = $null
+        if (Test-Path -LiteralPath $twldFile -PathType Leaf) { $twldBytes = [IO.File]::ReadAllBytes($twldFile) }
+        $total = $wldBytes.Length + $(if ($twldBytes) { $twldBytes.Length } else { 0 })
+        if ($total -gt [int]$script:Config.MaxTotalWorldBytes) { throw 'Пара .wld + .twld превышает лимит размера из config.json.' }
+        $known = @(Get-CloudWorlds | Where-Object { [string]$_.name -eq $worldName })
+        $replace = $false; $expectedRevision = 0
+        if ($known.Count -gt 0) {
+            Write-Warn ('Мир «' + $worldName + '» уже существует в облаке (ревизия ' + $known[0].revision + ').')
+            if ($known[0].serverBusy) { throw 'Нельзя заменить этот мир, пока его использует сервер.' }
+            $confirm = Read-Host 'Заменить облачную версию локальным файлом? Введите ДА для подтверждения'
+            if ($confirm -cne 'ДА') { Write-Info 'Загрузка отменена.'; return }
+            $replace = $true; $expectedRevision = [int]$known[0].revision
+        }
+        Write-Info ('Проверяю и загружаю «' + $worldName + '» в Google Drive...')
+        $uploadId = [Guid]::NewGuid().ToString('N')
+        $result = Invoke-CloudApi -Action 'importWorld' -Data @{
+            worldName = $worldName
+            replaceExisting = $replace
+            expectedRevision = $expectedRevision
+            uploadId = $uploadId
+            wldBase64 = [Convert]::ToBase64String($wldBytes)
+            wldSize = $wldBytes.Length
+            wldSha256 = (Get-Sha256Hex -Path $wldFile.FullName)
+            twldBase64 = $(if ($twldBytes) { [Convert]::ToBase64String($twldBytes) } else { $null })
+            twldSize = $(if ($twldBytes) { $twldBytes.Length } else { 0 })
+            twldSha256 = $(if ($twldBytes) { Get-Sha256Bytes -Bytes $twldBytes } else { $null })
+        }
+        Write-Ok ('Мир «' + $worldName + '» загружен в Google Drive. Ревизия: ' + $result.revision + '.')
+        if ($result.warning) { Write-Warn ([string]$result.warning) }
+        $script:SelectedWorld = $null
+    } catch {
+        Write-Fail $_.Exception.Message
+        Write-Warn 'Исходные локальные файлы не удалялись и не изменялись.'
+        Write-Log ('Import-LocalWorldToCloud: ' + $_.Exception.ToString()) 'ERROR'
+    }
+}
+
+function Connect-ExistingServer {
+    try {
+        $world = Get-SelectedCloudWorld -Prompt 'Выберите мир, к серверу которого хотите подключиться'
+        if (-not $world) { return }
+        $state = Get-CloudState -WorldId ([string]$world.id)
+        if (-not $state.worldReady) { Write-Warn 'Облачный мир ещё не инициализирован владельцем.'; return }
+        if (-not $state.serverOnline) {
+            if ($state.serverBusy) {
+                Write-Warn 'Хост зарезервировал мир, но ещё не подтвердил запуск сервера. Попробуйте через минуту.'
+            } else {
+                Write-Warn 'Сейчас сервер не запущен. Попросите хоста выбрать «Создать сервер».'
+            }
+            return
+        }
+
+        Write-Host ''
+        Write-Host 'СЕРВЕР РАБОТАЕТ' -ForegroundColor Green
+        if ($state.hostName) { Write-Host ('Хост: ' + $state.hostName) }
+        if ($state.publicIp) {
+            Write-Host ('Публичный адрес: ' + $state.publicIp + ':' + $state.port) -ForegroundColor Cyan
+            try { Set-Clipboard -Value ([string]$state.publicIp) } catch { }
+            Write-Ok 'Публичный IP скопирован в буфер обмена.'
+        } else {
+            Write-Warn 'Публичный IPv4 не опубликован. Возможно, у хоста CGNAT или сервис определения IP недоступен.'
+        }
+        if ($state.localIp) { Write-Host ('Локальный адрес (для одной сети): ' + $state.localIp + ':' + $state.port) }
+        Write-Host ('Порт: ' + $state.port + '/TCP')
+        Write-Host ('Последняя проверка хоста: ' + $state.heartbeatAt)
+        Write-Host ''
+        Write-Host 'В tModLoader: Multiplayer → Join via IP → введите IP хоста и порт 7777.'
+        Write-Host 'У всех игроков должны совпадать версия tModLoader и набор/версии модов.'
+        if ($state.publicIp) { Write-Host ('IP: ' + $state.publicIp) }
+    } catch { Write-Fail $_.Exception.Message }
+}
+
+function Show-CloudState {
+    try {
+        $world = Get-SelectedCloudWorld -Prompt 'Выберите мир для просмотра состояния'
+        if (-not $world) { return }
+        $state = Get-CloudState -WorldId ([string]$world.id)
+        if (-not $state.worldReady) { Write-Warn 'Облачный мир ещё не инициализирован. Владелец должен выполнить initializeCloudWorld() в Apps Script.'; return }
+        Write-Host ''
+        Write-Host 'СОСТОЯНИЕ ОБЛАЧНОГО МИРА' -ForegroundColor Cyan
+        Write-Host ('Мир: ' + $state.fileName)
+        Write-Host ('Ревизия: ' + $state.revision)
+        Write-Host ('Размер .wld: ' + [math]::Round(([double]$state.wldSize / 1MB), 2) + ' МБ')
+        Write-Host ('Файл .twld: ' + $(if ($state.twldPresent) { 'есть (' + [math]::Round(([double]$state.twldSize / 1MB), 2) + ' МБ)' } else { 'нет' }))
+        Write-Host ('Обновлено: ' + $state.updatedAt)
+        if ($state.serverOnline) {
+            Write-Host ('Сервер: РАБОТАЕТ (' + $state.hostName + ')') -ForegroundColor Green
+            if ($state.publicIp) { Write-Host ('Адрес: ' + $state.publicIp + ':' + $state.port) }
+        } elseif ($state.serverBusy) {
+            Write-Host 'Сервер: идёт запуск или хост ещё удерживает блокировку.' -ForegroundColor Yellow
+            Write-Host ('Блокировка истекает: ' + $state.leaseUntil)
+        } else {
+            Write-Host 'Сервер: не запущен.' -ForegroundColor Gray
+        }
+    } catch { Write-Fail $_.Exception.Message }
+}
+
+function Create-CloudServer {
+    param(
+        [object]$World = $null,
+        [object]$PreparedModSetup = $null
+    )
+    if ($World) {
+        $script:SelectedWorld = $World
+        $script:CurrentCloudRevision = [int]$World.revision
+        $script:LastCloudWorldState = $null
+        $world = $World
+    } else {
+        $world = Get-SelectedCloudWorld -Prompt 'Выберите облачный мир для запуска сервера'
+    }
+    if (-not $world) { return }
+    $installation = Find-TModLoader
+    if (-not $installation) {
+        Write-Fail 'Подходящий сервер tModLoader не найден. Установите/обновите tModLoader через Steam, запустите его один раз, затем повторите поиск.'
+        Write-Log 'Не найден прямой серверный бинарник tModLoader в стандартных Steam-библиотеках.' 'ERROR'
+        return
+    }
+    Write-Info ('Найден tModLoader: ' + $installation.InstallDir)
+    if (Test-LocalTcpPort -Port 7777 -TimeoutMs 500) {
+        Write-Fail 'Локальный TCP-порт 7777 уже занят. Закройте другой Terraria-сервер и повторите запуск.'
+        return
+    }
+
+    # Build an isolated per-world server Mods folder and let the host choose enabled mods
+    # before the cloud lease is acquired. This never edits the client's enabled.json.
+    $hostModSetup = $PreparedModSetup
+    if (-not $hostModSetup) {
+        $hostModSetup = Prepare-HostModSelection -Installation $installation -World $world
+    }
+    if (-not $hostModSetup) { return }
+    if (-not [bool]$hostModSetup.StartServer) {
+        Write-Ok 'Профиль модов сохранён. Сервер не запускался.'
+        Write-Host 'Для запуска снова выберите пункт [2]; сохранённые отметки будут загружены автоматически.' -ForegroundColor Cyan
+        return
+    }
+
+    $worldPath = Get-WorldFilePath
+    $twldPath = Get-TwldFilePath
+    $token = [Guid]::NewGuid().ToString('N')
+    $acquired = $false
+    $baseRevision = 0
+    $expectedTwld = $false
+    $process = $null
+    $manifestPath = $null
+    $serverStarted = $false
+    $script:ServerWasOnline = $false
+    $script:ServerStopMode = 'NotStarted'
+    $script:SafeStopSnapshotManifest = $null
+    $script:LastStopWasGraceful = $false
+    $script:LastStopWasForced = $false
+    $publicIp = Get-PublicIPv4
+    $localIp = Get-LocalIPv4
+
+    try {
+        Write-Info 'Проверяю состояние Google Drive и доступность блокировки...'
+        $state = Get-CloudState -WorldId ([string]$world.id)
+        if (-not $state.worldReady) { throw 'Владелец Google Drive ещё не инициализировал мир. Следуйте инструкции SETUP_RU.txt.' }
+        $baseRevision = [int]$state.revision
+        $acquire = Invoke-CloudApi -Action 'acquire' -Data @{
+            worldId = [string]$world.id
+            token = $token
+            expectedRevision = $baseRevision
+            hostName = $env:COMPUTERNAME
+            publicIp = $publicIp
+            localIp = $localIp
+        }
+        $acquired = $true
+        $expectedTwld = [bool]$acquire.twldFileId
+        Write-Ok ('Блокировка получена. Ревизия облачного мира: ' + $baseRevision)
+
+        $wldBytes = $null
+        $twldBytes = $null
+        $download = $null
+        $downloadMode = 'google-drive-direct'
+        $tempWld = Join-Path $script:LocalDataRoot ('download-' + [Guid]::NewGuid().ToString('N') + '.wld')
+        $tempTwld = Join-Path $script:LocalDataRoot ('download-' + [Guid]::NewGuid().ToString('N') + '.twld')
+        try {
+            try {
+                Write-Info 'Получаю прямые ссылки Google Drive (без base64 через Apps Script)...'
+                $download = Invoke-CloudApi -Action 'getDownloadLinks' -Data @{
+                    worldId = [string]$world.id
+                    token = $token
+                    wldFileId = [string]$acquire.wldFileId
+                    twldFileId = [string]$acquire.twldFileId
+                }
+                Write-Info ('Скачиваю .wld напрямую из Drive (' + [math]::Round(([double]$download.wldSize / 1MB), 2) + ' МБ)...')
+                Invoke-DriveDirectDownload -Url ([string]$download.wldUrl) -Destination $tempWld -ExpectedSize ([long]$download.wldSize)
+                if ((Get-Sha256Hex $tempWld) -ne [string]$download.wldSha256) { throw 'SHA-256 скачанного .wld не совпал с облачной ревизией.' }
+                Test-TerrariaWorldFile -Path $tempWld | Out-Null
+
+                if ($download.twldPresent) {
+                    Write-Info ('Скачиваю .twld напрямую из Drive (' + [math]::Round(([double]$download.twldSize / 1MB), 2) + ' МБ)...')
+                    Invoke-DriveDirectDownload -Url ([string]$download.twldUrl) -Destination $tempTwld -ExpectedSize ([long]$download.twldSize)
+                    if ((Get-Sha256Hex $tempTwld) -ne [string]$download.twldSha256) { throw 'SHA-256 скачанного .twld не совпал с облачной ревизией.' }
+                    $twldBytes = [IO.File]::ReadAllBytes($tempTwld)
+                }
+                $wldBytes = [IO.File]::ReadAllBytes($tempWld)
+            } catch {
+                $directError = $_.Exception.Message
+                Write-Warn ('Прямая загрузка Google Drive не удалась: ' + $directError)
+                Write-Warn 'Пробую резервный маршрут через Apps Script. Он может быть медленнее; доступность зависит от сети и провайде
