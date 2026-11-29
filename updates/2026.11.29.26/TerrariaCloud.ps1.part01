@@ -1,0 +1,429 @@
+﻿#requires -Version 5.1
+<#
+Terraria Cloud Launcher
+Windows 10/11 + Windows PowerShell 5.1
+Облачный мир: Google Drive через Apps Script Web App.
+Моды хоста копируются в отдельную серверную папку; выбор хранится отдельно для каждого облачного мира.
+#>
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+
+$script:BaseDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:ConfigPath = Join-Path $script:BaseDir 'config\config.json'
+$script:LogPath = Join-Path $script:BaseDir ('logs\launcher-' + (Get-Date -Format 'yyyy-MM') + '.log')
+$script:Config = $null
+$script:LocalDataRoot = $null
+$script:BackupRoot = $null
+$script:PendingRoot = $null
+$script:ServerLog = $null
+$script:ServerProcess = $null
+$script:CancelRequested = $false
+$script:CancelHandler = $null
+$script:SelectedWorld = $null
+$script:CurrentCloudRevision = 0
+$script:LastCloudWorldState = $null
+$script:ServerConsoleTypeLoaded = $false
+$script:ServerJobAssigned = $false
+$script:ServerWasOnline = $false
+$script:ServerStopMode = 'NotStarted'
+$script:StopRequest = $null
+$script:SafeStopSnapshotManifest = $null
+$script:LastStopWasGraceful = $false
+$script:LastStopWasForced = $false
+
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = '[{0}] [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 } catch { }
+}
+
+function Write-Info { param([string]$Message) Write-Host ('[ИНФО] ' + $Message) -ForegroundColor Cyan; Write-Log $Message 'INFO' }
+function Write-Ok { param([string]$Message) Write-Host ('[ГОТОВО] ' + $Message) -ForegroundColor Green; Write-Log $Message 'OK' }
+function Write-Warn { param([string]$Message) Write-Host ('[ВНИМАНИЕ] ' + $Message) -ForegroundColor Yellow; Write-Log $Message 'WARN' }
+function Write-Fail { param([string]$Message) Write-Host ('[ОШИБКА] ' + $Message) -ForegroundColor Red; Write-Log $Message 'ERROR' }
+
+function Initialize-Launcher {
+    New-Item -ItemType Directory -Path (Join-Path $script:BaseDir 'logs') -Force | Out-Null
+    Write-Log 'Лаунчер запущен. BUILD=2026-11-29.26-REMOTE-GRACEFUL-STOP-NO-GUI; JSON_SERIALIZER=DOTNET-JAVASCRIPT; JSON_ARRAY_STACK_FLATTEN=ON; SELECTED_MODS_ROUNDTRIP=ON; PROFILE_STRING_REPAIR=KNOWN-FILES-ONLY; MOD_DISCOVERY=CLIENT+STEAMWORKSHOP; SERVER_MODPATH=ISOLATED; ENABLED_JSON=PER_WORLD; MOD_SELECTOR=WINFORMS-DARK-3ACTION; MOD_PROFILE_RUN_ACTION=ON; FORCE_STOP_SAVE=VERIFIED_SNAPSHOT; FORCE_STOP_NOSAVE=NO_GUI; CONTROL_PANEL=NONE; REMOTE_STOP=API6_ACK; CONSOLE_STREAMS=INHERITED; KILL_ON_CLOSE=ON; NO_LOOPBACK_PROBES=ON'
+    Write-Host '[СБОРКА] 2026-11-29.26 — удалённый штатный запрос остановки без отдельного окна.' -ForegroundColor DarkCyan 
+
+    if (-not (Test-Path -LiteralPath $script:ConfigPath)) {
+        $example = Join-Path $script:BaseDir 'config\config.example.json'
+        if (Test-Path -LiteralPath $example) {
+            Copy-Item -LiteralPath $example -Destination $script:ConfigPath
+            Write-Warn 'Создан config\config.json из примера. Сначала настройте адрес Apps Script и API-ключ в этом файле.'
+        }
+        throw 'Не настроен config\config.json. Откройте его, вставьте адрес опубликованного Apps Script и общий API-ключ, затем запустите лаунчер снова.'
+    }
+
+    try {
+        $raw = Get-Content -LiteralPath $script:ConfigPath -Raw -Encoding UTF8
+        $script:Config = $raw | ConvertFrom-Json
+    } catch {
+        throw 'Файл config\config.json имеет неверный JSON. Исправьте его по образцу config.example.json.'
+    }
+
+    if ([string]::IsNullOrWhiteSpace([string]$script:Config.WebAppUrl) -or $script:Config.WebAppUrl -like '*PASTE_DEPLOYMENT_ID*') {
+        throw 'В config\config.json не указан адрес опубликованного Google Apps Script.'
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$script:Config.ApiKey) -or $script:Config.ApiKey -like 'PASTE_*' -or $script:Config.ApiKey.Length -lt 32) {
+        throw 'В config\config.json не указан общий API-ключ. Вставьте тот же случайный ключ, который записан в свойствах Apps Script.'
+    }
+    if ([string]$script:Config.DriveFolderId -ne '1Uxr6P2g_Trt9TfMMXOhG0z39gwBJ09Vn') {
+        throw 'ID папки Google Drive в конфигурации не совпадает с ID этого проекта.'
+    }
+    if (-not $script:Config.WorldName) { $script:Config | Add-Member -NotePropertyName WorldName -NotePropertyValue 'лебедев' -Force }
+    if (-not $script:Config.AutosaveCheckpointSeconds) { $script:Config | Add-Member -NotePropertyName AutosaveCheckpointSeconds -NotePropertyValue 90 -Force }
+    if ([int]$script:Config.ServerPort -ne 7777) { throw 'Для этого проекта должен быть указан порт 7777.' }
+
+    $url = $null
+    if (-not [Uri]::TryCreate([string]$script:Config.WebAppUrl, [UriKind]::Absolute, [ref]$url) -or $url.Scheme -ne 'https') {
+        throw 'Адрес Apps Script должен быть корректной HTTPS-ссылкой формата https://script.google.com/macros/s/DEPLOYMENT_ID/exec.'
+    }
+    if ($url.Host -eq 'script.googleusercontent.com' -or $url.AbsolutePath -match '/macros/echo') {
+        throw 'Вы указали ссылку на результат перенаправления Google (googleusercontent/macros/echo), а не адрес Web App. Откройте Apps Script → Развернуть → Управление развертываниями и скопируйте URL веб-приложения, заканчивающийся на /exec.'
+    }
+    if ($url.Host -ne 'script.google.com' -or $url.AbsolutePath -notmatch '^/macros/s/[^/]+/exec/?$') {
+        throw 'Нужен канонический URL веб-приложения: https://script.google.com/macros/s/DEPLOYMENT_ID/exec. Ссылка /dev или googleusercontent/macros/echo не подходит.'
+    }
+
+    $dataDirectory = [Environment]::ExpandEnvironmentVariables([string]$script:Config.LocalDataDirectory)
+    if ([string]::IsNullOrWhiteSpace($dataDirectory)) {
+        $dataDirectory = Join-Path $env:LOCALAPPDATA 'TerrariaCloudLauncher'
+    }
+    $script:LocalDataRoot = $dataDirectory
+    $script:BackupRoot = Join-Path $script:LocalDataRoot 'backups'
+    $script:PendingRoot = Join-Path $script:LocalDataRoot 'pending'
+    $script:RecoveryCandidateRoot = Join-Path $script:LocalDataRoot 'recovery-candidates'
+    New-Item -ItemType Directory -Path $script:LocalDataRoot, $script:BackupRoot, $script:PendingRoot, $script:RecoveryCandidateRoot -Force | Out-Null
+
+    $documentsPath = [Environment]::GetFolderPath('MyDocuments')
+    if ([string]::IsNullOrWhiteSpace($documentsPath)) { $documentsPath = Join-Path $env:USERPROFILE 'Documents' }
+    $script:TmlUserDirectory = Join-Path $documentsPath 'My Games\Terraria\tModLoader'
+    $script:WorldDirectory = Join-Path $script:TmlUserDirectory 'Worlds'
+    $script:ClientModsDirectory = Join-Path $script:TmlUserDirectory 'Mods'
+    $script:HostModProfilesRoot = Join-Path $script:LocalDataRoot 'host-mod-profiles'
+    $script:HostServerDataRoot = Join-Path $script:LocalDataRoot 'server-data'
+    New-Item -ItemType Directory -Path $script:WorldDirectory, $script:HostModProfilesRoot, $script:HostServerDataRoot -Force | Out-Null
+}
+
+function Throw-CloudApiError {
+    param([string]$Code, [string]$Message)
+    $exception = New-Object -TypeName System.Exception -ArgumentList $Message
+    $exception.Data['TclErrorCode'] = $Code
+    throw $exception
+}
+
+function Invoke-CloudApi {
+    param(
+        [Parameter(Mandatory = $true)][string]$Action,
+        [hashtable]$Data = @{},
+        [int]$TimeoutOverride = 0,
+        [int]$MaxAttemptsOverride = 0
+    )
+
+    $payload = [ordered]@{
+        action = $Action
+        apiKey = [string]$script:Config.ApiKey
+        clientVersion = '2026-11-29.26'
+    }
+    foreach ($key in $Data.Keys) { $payload[$key] = $Data[$key] }
+    $json = $payload | ConvertTo-Json -Depth 12 -Compress
+    $body = [Text.Encoding]::UTF8.GetBytes($json)
+    $timeout = if ($TimeoutOverride -gt 0) { $TimeoutOverride } else { [int]$script:Config.RequestTimeoutSeconds }
+    if ($timeout -lt 10) { $timeout = 10 }
+    if ($timeout -gt 480) { $timeout = 480 }
+
+    $maxAttempts = 3
+    if ($MaxAttemptsOverride -gt 0) { $maxAttempts = [math]::Min(3, [math]::Max(1, $MaxAttemptsOverride)) }
+    $result = $null
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            $response = Invoke-WebRequest -Uri ([string]$script:Config.WebAppUrl) -Method Post `
+                -Body $body -ContentType 'application/json; charset=utf-8' `
+                -TimeoutSec $timeout -MaximumRedirection 10 -UseBasicParsing -ErrorAction Stop
+            try { $result = $response.Content | ConvertFrom-Json -ErrorAction Stop }
+            catch {
+                Write-Log ('Apps Script вернул не JSON для действия ' + $Action + '; HTTP ' + $response.StatusCode) 'ERROR'
+                throw 'Google Apps Script вернул непонятный ответ. Проверьте доступ «Все» и URL веб-приложения /exec.'
+            }
+            if ($result -and $result.errorCode -eq 'SERVER_BUSY' -and $attempt -lt $maxAttempts) {
+                $delay = 2 * $attempt
+                Write-Warn ('Apps Script занят другой операцией (' + $Action + '). Повтор через ' + $delay + ' сек.')
+                Start-Sleep -Seconds $delay
+                continue
+            }
+            break
+        } catch {
+            $statusCode = 0
+            $responseText = ''
+            try {
+                $webResponse = $_.Exception.Response
+                if ($webResponse) {
+                    $statusCode = [int]$webResponse.StatusCode
+                    $reader = New-Object IO.StreamReader($webResponse.GetResponseStream())
+                    try { $responseText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                }
+            } catch { }
+            $retryable = ($statusCode -eq 0 -or $statusCode -eq 408 -or $statusCode -eq 425 -or $statusCode -eq 429 -or $statusCode -ge 500)
+            if (-not $retryable -or $attempt -eq $maxAttempts) {
+                $detail = if ($responseText) { $responseText } else { $_.Exception.Message }
+                Write-Log ('Ошибка HTTP при действии ' + $Action + ' после ' + $attempt + ' попыток: ' + $detail) 'ERROR'
+                throw ('Не удалось выполнить запрос к Google Apps Script (' + $Action + '): ' + $detail + '. Проверенная локальная копия не удалена.')
+            }
+            $delay = @(2,5,10)[$attempt - 1]
+            Write-Warn ('Временный сбой связи с Google (' + $Action + ', попытка ' + $attempt + '/' + $maxAttempts + '). Повтор через ' + $delay + ' сек.')
+            Write-Log ('Transient HTTP error for ' + $Action + '; status=' + $statusCode + '; attempt=' + $attempt + '; ' + $_.Exception.Message) 'WARN'
+            Start-Sleep -Seconds $delay
+        }
+    }
+
+    if (-not $result) { throw 'Google Apps Script не вернул результат запроса.' }
+    if ($result.apiVersion -and [int]$result.apiVersion -lt 5) {
+        Write-Log ('Apps Script API устарел: для аварийного освобождения блокировки требуется версия 5, получена ' + $result.apiVersion) 'WARN'
+    } elseif (-not $result.apiVersion) {
+        Write-Log 'Apps Script не вернул apiVersion. Вероятно, развёрнута старая версия Code.gs.' 'WARN'
+    }
+
+    if (-not $result.ok) {
+        $code = [string]$result.errorCode
+        $message = [string]$result.message
+        Write-Log ('API ' + $Action + ' / ' + $code + ': ' + $message) 'ERROR'
+        switch ($code) {
+            'UNAUTHORIZED' { throw 'Ключ доступа не совпадает. Сверьте API_KEY в Apps Script и config.json.' }
+            'WORLD_BUSY' { Throw-CloudApiError -Code $code -Message $message }
+            'SERVER_BUSY' { throw 'Google Apps Script занят другой операцией. Повторите попытку через несколько секунд; локальные снимки сохранены.' }
+            'WORLD_EXISTS' { throw $message }
+            'WORLD_NOT_FOUND' { throw $message }
+            'INVALID_WORLD_NAME' { throw $message }
+            'REVISION_CONFLICT' { throw $message }
+            'LEASE_EXPIRED' { Throw-CloudApiError -Code $code -Message 'Срок блокировки истёк. Сервер должен немедленно остановиться. Сохранённая локальная копия не будет автоматически перезаписана.' }
+            'LOCK_NOT_OWNED' { Throw-CloudApiError -Code $code -Message 'Блокировка принадлежит другому хосту или уже истекла. Публикация отменена.' }
+            'SERVER_NOT_ONLINE' { Throw-CloudApiError -Code $code -Message 'Текущий хост давно не отправлял heartbeat. Безопасный запрос остановки отправить нельзя; оставьте блокировку и дождитесь её истечения.' }
+            'LOCK_NOT_ACTIVE' { Throw-CloudApiError -Code $code -Message 'Облачная блокировка уже отсутствует или истекла. Обновите состояние мира.' }
+            'WORLD_NOT_READY' { throw 'Облачный каталог не инициализирован. Используйте загрузку мира или инструкцию владельца.' }
+            'UNKNOWN_ACTION' {
+                if ($Action -eq 'getDownloadLinks') { throw 'Опубликованный Apps Script не поддерживает getDownloadLinks. Лаунчер попробует резервное скачивание; для прямого скачивания обновите Code.gs и разверните новую версию.' }
+                if ($Action -eq 'abandon') { throw 'Опубликованный Apps Script не поддерживает безопасное освобождение блокировки без публикации. Обновите Code.gs до API v5 и разверните новую версию.' }
+                if ($Action -eq 'requestStop') { throw 'Опубликованный Apps Script не поддерживает запрос штатной остановки. Обновите Code.gs до API v6 и разверните новую версию.' }
+                throw $message
+            }
+            'DUPLICATE_WORLD_FILES' { throw $message }
+            'DUPLICATE_TWLD_FILES' { throw $message }
+            'DRIVE_CHECKSUM_MISMATCH' { throw 'Контрольная сумма мира в Google Drive не совпала. Сервер не запущен.' }
+            'WORLD_CHECKSUM_MISMATCH' { throw 'Контрольная сумма локального мира не прошла проверку. Облачный мир не изменён.' }
+            'INVALID_WORLD_FILE' { throw 'Файл не прошёл проверку формата Terraria. Облачный мир не изменён.' }
+            'PUBLISH_REQUIRED' { throw 'Google Drive не подтвердил публикацию. Блокировка сохранена до истечения срока.' }
+            'PAYLOAD_TOO_LARGE' { throw 'Пакет мира слишком большой для текущего API. Локальная копия сохранена.' }
+            default { throw $message }
+        }
+    }
+    return $result
+}
+
+function Get-CloudWorlds {
+    $result = Invoke-CloudApi -Action 'listWorlds'
+    return @($result.worlds)
+}
+
+function Get-CloudState {
+    param([Parameter(Mandatory = $true)][string]$WorldId)
+    return Invoke-CloudApi -Action 'getState' -Data @{ worldId = $WorldId }
+}
+
+function Resolve-WorldBusy {
+    param(
+        [Parameter(Mandatory = $true)][object]$World,
+        [Parameter(Mandatory = $true)][object]$State
+    )
+
+    if (-not [bool]$State.serverBusy) { return $true }
+    $initialRevision = [int]$State.revision
+    $worldName = [string]$World.name
+
+    while ($true) {
+        if (-not [bool]$State.serverBusy) {
+            $script:CurrentCloudRevision = [int]$State.revision
+            Write-Ok 'Блокировка уже свободна.'
+            return $true
+        }
+        Write-Host ''
+        Write-Warn ('Мир «' + $worldName + '» сейчас заблокирован другим хостом.')
+        Write-Host ('  Хост: ' + $(if ($State.hostName) { [string]$State.hostName } else { 'неизвестен' }))
+        Write-Host ('  Статус: ' + $(if ($State.serverOnline) { 'сервер отвечает' } else { 'нет свежего heartbeat' }))
+        if ($State.heartbeatAt) { Write-Host ('  Последний heartbeat: ' + [string]$State.heartbeatAt) }
+        if ($State.leaseUntil) { Write-Host ('  Блокировка истекает: ' + [string]$State.leaseUntil) }
+
+        if ([bool]$State.serverOnline) {
+            Write-Host '  [1] Попросить текущий хост сохранить мир, остановить сервер и освободить блокировку'
+        } else {
+            Write-Host '  [1] Дождаться автоматического истечения блокировки и обновлять статус'
+        }
+        Write-Host '  [2] Оставить блокировку и отменить создание сервера'
+        $choice = Read-Host 'Ваш выбор'
+        if ($choice -eq '2') {
+            Write-Info 'Блокировка оставлена без изменений. Новый сервер не запускался.'
+            return $false
+        }
+        if ($choice -ne '1') {
+            Write-Warn 'Введите 1 или 2.'
+            continue
+        }
+
+        if (-not [bool]$State.serverOnline) {
+            Write-Warn 'Хост не отвечает свежими heartbeat. Действующую аренду нельзя просто удалить: сервер может всё ещё работать без связи.'
+            Write-Info 'Жду автоматического истечения аренды; при возобновлении heartbeat предложу штатный запрос остановки.'
+
+            $leaseUntil = [DateTime]::MinValue
+            try { $leaseUntil = [DateTime]::Parse([string]$State.leaseUntil).ToUniversalTime() } catch { }
+            if ($leaseUntil -eq [DateTime]::MinValue) {
+                $State = Get-CloudState -WorldId ([string]$World.id)
+                if (-not [bool]$State.serverBusy) {
+                    $script:CurrentCloudRevision = [int]$State.revision
+                    Write-Ok 'Блокировка уже свободна.'
+                    return $true
+                }
+                try { $leaseUntil = [DateTime]::Parse([string]$State.leaseUntil).ToUniversalTime() } catch { }
+            }
+            $nextWaitNotice = [DateTime]::UtcNow
+            while ($leaseUntil -gt [DateTime]::UtcNow) {
+                $secondsLeft = [int]($leaseUntil - [DateTime]::UtcNow).TotalSeconds
+                if ([DateTime]::UtcNow -ge $nextWaitNotice) {
+                    Write-Host ('Осталось до автоматического истечения аренды: около ' + $secondsLeft + ' сек.') -ForegroundColor Gray
+                    $nextWaitNotice = [DateTime]::UtcNow.AddSeconds(30)
+                }
+                Start-Sleep -Seconds ([math]::Min(10, [math]::Max(1, $secondsLeft)))
+                $fresh = Get-CloudState -WorldId ([string]$World.id)
+                if (-not [bool]$fresh.serverBusy) {
+                    $script:CurrentCloudRevision = [int]$fresh.revision
+                    Write-Ok 'Срок аренды истёк, блокировка свободна.'
+                    return $true
+                }
+                if ([bool]$fresh.serverOnline) {
+                    Write-Info 'Хост снова отвечает. Перехожу к запросу штатной остановки.'
+                    $State = $fresh
+                    break
+                }
+                try {
+                    $updatedLease = [DateTime]::Parse([string]$fresh.leaseUntil).ToUniversalTime()
+                    if ($updatedLease -gt $leaseUntil) { $leaseUntil = $updatedLease }
+                } catch { }
+                $State = $fresh
+            }
+            if (-not [bool]$State.serverOnline) {
+                $State = Get-CloudState -WorldId ([string]$World.id)
+                if (-not [bool]$State.serverBusy) {
+                    $script:CurrentCloudRevision = [int]$State.revision
+                    Write-Ok 'Блокировка автоматически истекла.'
+                    return $true
+                }
+                continue
+            }
+        }
+
+        $requestId = [Guid]::NewGuid().ToString('N')
+        try {
+            $request = Invoke-CloudApi -Action 'requestStop' -Data @{
+                worldId = [string]$World.id
+                requestId = $requestId
+                requesterHostName = $env:COMPUTERNAME
+            }
+        } catch {
+            $cloudCode = [string]$_.Exception.Data['TclErrorCode']
+            if ($cloudCode -in @('SERVER_NOT_ONLINE', 'LOCK_NOT_ACTIVE')) {
+                Write-Warn 'Состояние блокировки изменилось во время запроса. Обновляю сведения.'
+                $State = Get-CloudState -WorldId ([string]$World.id)
+                continue
+            }
+            throw
+        }
+
+        if ($request.alreadyRequested) {
+            Write-Info 'Запрос остановки уже ожидает обработки текущим хостом.'
+        } else {
+            Write-Ok 'Запрос передан текущему хосту.'
+        }
+        Write-Host 'Ожидаю: хост выполнит save, проверит копию мира, завершит tModLoader и опубликует ревизию.' -ForegroundColor Cyan
+        Write-Host 'Новый сервер не будет запущен, пока облачная блокировка не освободится.' -ForegroundColor Cyan
+
+        $deadline = [DateTime]::UtcNow.AddMinutes(10)
+        $nextNotice = [DateTime]::UtcNow.AddSeconds(90)
+        $acknowledged = [bool]$request.stopRequestSeenAt
+        $lastStatus = [DateTime]::UtcNow
+        while ([DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Seconds 5
+            try {
+                $fresh = Get-CloudState -WorldId ([string]$World.id)
+            } catch {
+                Write-Warn ('Не удалось обновить состояние; повторяю проверку: ' + $_.Exception.Message)
+                continue
+            }
+
+            if (-not [bool]$fresh.serverBusy) {
+                $script:CurrentCloudRevision = [int]$fresh.revision
+                if ($script:SelectedWorld -and $script:SelectedWorld.PSObject.Properties['revision']) {
+                    $script:SelectedWorld.revision = [int]$fresh.revision
+                }
+                if ([int]$fresh.revision -gt $initialRevision) {
+                    Write-Ok ('Сервер остановлен, новая ревизия опубликована: ' + $fresh.revision + '. Блокировка свободна.')
+                    return $true
+                }
+                Write-Warn ('Блокировка освободилась без подтверждения новой ревизии. В облаке осталась последняя подтверждённая версия ' + $fresh.revision + '.')
+                $startAnyway = Read-Host 'Запустить сервер на последней подтверждённой версии? (Y/N)'
+                return ($startAnyway -match '^[YyДд]$')
+            }
+
+            if (-not $acknowledged -and $fresh.stopRequestSeenAt) {
+                $acknowledged = $true
+                Write-Ok 'Текущий хост получил запрос и начал штатную остановку.'
+            }
+            if (-not $acknowledged -and [DateTime]::UtcNow -ge $nextNotice) {
+                Write-Warn 'Хост пока не подтвердил запрос. Убедитесь, что на компьютере хоста установлен лаунчер версии 2026.11.29.26 или новее.'
+                $nextNotice = [DateTime]::UtcNow.AddSeconds(90)
+            }
+            if (([DateTime]::UtcNow - $lastStatus).TotalSeconds -ge 30) {
+                Write-Host ('Ожидание освобождения блокировки... Последняя облачная ревизия: ' + $fresh.revision)
+                $lastStatus = [DateTime]::UtcNow
+            }
+        }
+
+        Write-Warn 'Хост не освободил блокировку за 10 минут. Блокировка оставлена; новый сервер не запущен.'
+        Write-Warn 'Не удаляйте lock-файл вручную. Проверьте окно консоли на компьютере хоста и логи лаунчера.'
+        return $false
+    }
+}
+
+function Get-SelectedWorldName {
+    if ($script:SelectedWorld -and $script:SelectedWorld.name) { return [string]$script:SelectedWorld.name }
+    return [string]$script:Config.WorldName
+}
+
+function Get-SelectedWorldId {
+    if (-not $script:SelectedWorld -or -not $script:SelectedWorld.id) { throw 'Сначала выберите мир из облачного списка.' }
+    return [string]$script:SelectedWorld.id
+}
+
+function Get-WorldFilePath {
+    $name = Get-SelectedWorldName
+    return Join-Path $script:WorldDirectory ($name + '.wld')
+}
+
+function Get-TwldFilePath {
+    $name = Get-SelectedWorldName
+    return Join-Path $script:WorldDirectory ($name + '.twld')
+}
+
+function Select-CloudWorld {
+    param([string]$Prompt = 'Выберите облачный мир для запуска')
+    $worlds = @(Get-CloudWorlds)
+    if ($worlds.Count -eq 0) {
+        Write-Warn 'В облачном каталоге пока нет миров. Сначала выберите пункт загрузки мира с компьютера.'
+        return $null
+    }
+    Write-Host ''
+    Write-Host $Prompt -ForegroundColor Cyan
+    for ($i = 0; $i -lt $worlds.Count; $i++) {
+        $w = $worlds[$i]
+        $status = if ($w.serverOnline) { 'СЕРВЕР РАБОТАЕТ' } elseif ($w.serverBu
