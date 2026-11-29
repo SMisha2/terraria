@@ -1,0 +1,706 @@
+        $serverExe = Join-Path $candidate 'tModLoaderServer.exe'
+        $dll = Join-Path $candidate 'tModLoader.dll'
+        $dotnet = Join-Path $candidate 'dotnet\dotnet.exe'
+        if (-not (Test-Path -LiteralPath $dotnet)) {
+            $dotnetCommand = Get-Command 'dotnet.exe' -ErrorAction SilentlyContinue
+            if ($dotnetCommand) { $dotnet = $dotnetCommand.Source } else { $dotnet = '' }
+        }
+        $hasServerExe = Test-Path -LiteralPath $serverExe -PathType Leaf
+        $hasDllRuntime = (Test-Path -LiteralPath $dll -PathType Leaf) -and -not [string]::IsNullOrWhiteSpace($dotnet)
+        if ($hasServerExe -or $hasDllRuntime) {
+            return [pscustomobject]@{
+                InstallDir = (Resolve-Path -LiteralPath $candidate).Path
+                ServerExe = $(if ($hasServerExe) { $serverExe } else { '' })
+                Dll = $(if (Test-Path -LiteralPath $dll -PathType Leaf) { $dll } else { '' })
+                Dotnet = $dotnet
+            }
+        }
+    }
+    return $null
+}
+
+function Get-JsonModNameList {
+    param(
+        [string]$JsonText,
+        [object]$Value,
+        [string[]]$KnownNames = @(),
+        [string]$Context = 'enabled.json'
+    )
+
+    if ($PSBoundParameters.ContainsKey('JsonText')) {
+        try {
+            Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+            $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $serializer.MaxJsonLength = 20MB
+            $root = $serializer.DeserializeObject($JsonText)
+        } catch {
+            throw ('Не удалось разобрать ' + $Context + ': ' + $_.Exception.Message)
+        }
+    } else {
+        $root = $Value
+    }
+
+    $knownLookup = @{}
+    foreach ($known in $KnownNames) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$known)) {
+            $knownLookup[([string]$known).ToLowerInvariant()] = [string]$known
+        }
+    }
+
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    if ($null -ne $root) { $stack.Push($root) }
+
+    while ($stack.Count -gt 0) {
+        $item = $stack.Pop()
+        if ($null -eq $item) { continue }
+
+        if ($item -is [string]) {
+            $candidate = ([string]$item).Trim()
+            if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+
+            if ($knownLookup.Count -gt 0 -and -not $knownLookup.ContainsKey($candidate.ToLowerInvariant())) {
+                # Repair legacy profiles which stored several names as one space-joined
+                # string. Split only if every token maps to an actual .tmod basename.
+                $parts = @($candidate -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                if ($parts.Count -gt 1) {
+                    $allKnown = $true
+                    foreach ($part in $parts) {
+                        if (-not $knownLookup.ContainsKey(([string]$part).ToLowerInvariant())) { $allKnown = $false; break }
+                    }
+                    if ($allKnown) {
+                        foreach ($part in $parts) {
+                            $canonical = $knownLookup[([string]$part).ToLowerInvariant()]
+                            if (-not $result.Contains($canonical)) { $result.Add($canonical) }
+                        }
+                        Write-Log ($Context + ': восстановлена склеенная строка в ' + $parts.Count + ' отдельных имён мода.') 'WARN'
+                        continue
+                    }
+                }
+            }
+
+            if ($knownLookup.Count -gt 0 -and $knownLookup.ContainsKey($candidate.ToLowerInvariant())) {
+                $candidate = $knownLookup[$candidate.ToLowerInvariant()]
+            }
+            if (-not $result.Contains($candidate)) { $result.Add($candidate) }
+            continue
+        }
+
+        if ($item -is [System.Array] -or $item -is [System.Collections.IList]) {
+            # Stack is LIFO; reverse to preserve the original JSON/selection order.
+            for ($i = $item.Count - 1; $i -ge 0; $i--) { $stack.Push($item[$i]) }
+            continue
+        }
+
+        if ($item -is [System.Collections.IDictionary]) {
+            if ($item.Contains('enabledMods')) {
+                $stack.Push($item['enabledMods'])
+                continue
+            }
+            foreach ($key in $item.Keys) {
+                if ([bool]$item[$key]) { $stack.Push([string]$key) }
+            }
+            continue
+        }
+
+        if ($item.PSObject -and $item.PSObject.Properties['enabledMods']) {
+            $stack.Push($item.enabledMods)
+            continue
+        }
+        throw ('В ' + $Context + ' найден элемент неподдерживаемого типа: ' + $item.GetType().FullName)
+    }
+
+    return $result.ToArray()
+}
+
+function Write-EnabledModsJson {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string[]]$Names = @()
+    )
+    Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+    $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $cleanNames = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($name in $Names) {
+        $value = [string]$name
+        if (-not [string]::IsNullOrWhiteSpace($value) -and -not $cleanNames.Contains($value)) { $cleanNames.Add($value) }
+    }
+    # Serialize a real .NET string[] directly; do not pipe it through ConvertTo-Json.
+    $json = $serializer.Serialize([string[]]$cleanNames.ToArray())
+    $roundTrip = $serializer.DeserializeObject($json)
+    if ($roundTrip -isnot [System.Array] -or $roundTrip.Length -ne $cleanNames.Count) {
+        throw 'Внутренняя проверка enabled.json не прошла: сериализатор вернул не массив модов.'
+    }
+    for ($i = 0; $i -lt $roundTrip.Length; $i++) {
+        if ([string]$roundTrip[$i] -cne [string]$cleanNames[$i]) {
+            throw 'Внутренняя проверка enabled.json не прошла: имена модов изменились при сериализации.'
+        }
+    }
+    [IO.File]::WriteAllText($Path, $json, ([System.Text.UTF8Encoding]::new($false)))
+    return $json
+}
+
+function Get-ClientEnabledModNames {
+    param([string[]]$KnownNames = @())
+    $path = Join-Path $script:ClientModsDirectory 'enabled.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return @() }
+    try {
+        $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+        return @(Get-JsonModNameList -JsonText $raw -KnownNames $KnownNames -Context 'клиентский enabled.json')
+    } catch {
+        Write-Warn ('Не удалось прочитать клиентский enabled.json: ' + $_.Exception.Message)
+        Write-Log ('Invalid client enabled.json: ' + $_.Exception.ToString()) 'WARN'
+        return @()
+    }
+}
+
+function Get-HostModInventory {
+    param([Parameter(Mandatory = $true)]$Installation)
+
+    $sources = New-Object System.Collections.Generic.List[object]
+    $sources.Add([pscustomobject]@{ Path = [string]$script:ClientModsDirectory; Kind = 'Папка модов клиента'; Priority = 1; Recursive = $false })
+    $installMods = Join-Path ([string]$Installation.InstallDir) 'Mods'
+    if ($installMods -ne $script:ClientModsDirectory) {
+        $sources.Add([pscustomobject]@{ Path = $installMods; Kind = 'Папка tModLoader'; Priority = 2; Recursive = $false })
+    }
+    foreach ($steamRoot in (Get-SteamRoots)) {
+        $workshopRoot = Join-Path $steamRoot 'steamapps\workshop\content\1281930'
+        $sources.Add([pscustomobject]@{ Path = $workshopRoot; Kind = 'Steam Workshop'; Priority = 3; Recursive = $true })
+    }
+
+    # Internal mod names used in enabled.json are the .tmod file names without extension.
+    # Prefer the client's actual Mods folder, then the tModLoader install folder, then Workshop copies.
+    $byName = @{}
+    foreach ($source in $sources) {
+        if (-not (Test-Path -LiteralPath $source.Path -PathType Container)) { continue }
+        try {
+            if ($source.Recursive) {
+                $files = @(Get-ChildItem -LiteralPath $source.Path -Filter '*.tmod' -File -Recurse -ErrorAction SilentlyContinue)
+            } else {
+                $files = @(Get-ChildItem -LiteralPath $source.Path -Filter '*.tmod' -File -ErrorAction SilentlyContinue)
+            }
+        } catch {
+            Write-Log ('Не удалось просканировать папку модов ' + $source.Path + ': ' + $_.Exception.Message) 'WARN'
+            continue
+        }
+        foreach ($file in $files) {
+            $name = [IO.Path]::GetFileNameWithoutExtension($file.Name)
+            if ([string]::IsNullOrWhiteSpace($name)) { continue }
+            $key = $name.ToLowerInvariant()
+            $workshopId = ''
+            if ($source.Kind -eq 'Steam Workshop') {
+                try {
+                    $relative = $file.FullName.Substring($source.Path.TrimEnd('\').Length).TrimStart('\')
+                    $firstSegment = ($relative -split '[\\/]')[0]
+                    if ($firstSegment -match '^\d{5,}$') { $workshopId = $firstSegment }
+                } catch { }
+            }
+            $candidate = [pscustomobject]@{
+                Name = $name
+                Path = $file.FullName
+                Length = [int64]$file.Length
+                SizeMB = [math]::Round(($file.Length / 1MB), 2)
+                LastWriteTimeUtc = $file.LastWriteTimeUtc
+                Source = [string]$source.Kind
+                Priority = [int]$source.Priority
+                WorkshopId = $workshopId
+                Sha256 = ''
+            }
+            if (-not $byName.ContainsKey($key)) {
+                $byName[$key] = $candidate
+            } else {
+                $existing = $byName[$key]
+                $preferCandidate = ($candidate.Priority -lt $existing.Priority) -or
+                    ($candidate.Priority -eq $existing.Priority -and $candidate.LastWriteTimeUtc -gt $existing.LastWriteTimeUtc)
+                if ($preferCandidate) {
+                    # Keep Workshop identity even when the best binary is from the client's Mods folder.
+                    if (-not $candidate.WorkshopId -and $existing.WorkshopId) { $candidate.WorkshopId = $existing.WorkshopId }
+                    $byName[$key] = $candidate
+                } elseif ($candidate.WorkshopId -and -not $existing.WorkshopId) {
+                    $existing.WorkshopId = $candidate.WorkshopId
+                }
+            }
+        }
+    }
+    $result = @($byName.Values | Sort-Object Name)
+    Write-Log ('Найдено уникальных файлов .tmod: ' + $result.Count)
+    return $result
+}
+
+function Get-HostModProfilePath {
+    param([Parameter(Mandatory = $true)][string]$WorldId)
+    $safeId = [regex]::Replace($WorldId, '[^A-Za-z0-9._-]', '_')
+    if ([string]::IsNullOrWhiteSpace($safeId)) { throw 'Не удалось сформировать имя профиля модов для выбранного мира.' }
+    return Join-Path $script:HostModProfilesRoot ($safeId + '.json')
+}
+
+function Show-HostModSelectorConsole {
+    param(
+        [object[]]$Inventory,
+        [string[]]$DefaultSelected,
+        [string[]]$ClientEnabled,
+        [string]$WorldName
+    )
+    $selected = @{}
+    foreach ($name in $DefaultSelected) { if ($name) { $selected[[string]$name] = $true } }
+    while ($true) {
+        Clear-Host
+        Write-Host ('МОДЫ ДЛЯ ХОСТА — ' + $WorldName) -ForegroundColor Cyan
+        Write-Host 'Все найденные .tmod уже скопированы в отдельную папку сервера.'
+        Write-Host 'Выбранные моды будут записаны в серверный enabled.json.'
+        Write-Host ''
+        for ($i = 0; $i -lt $Inventory.Count; $i++) {
+            $mod = $Inventory[$i]
+            $mark = if ($selected.ContainsKey($mod.Name)) { '[x]' } else { '[ ]' }
+            Write-Host ('  {0,3}. {1} {2} ({3} МБ; {4})' -f ($i + 1), $mark, $mod.Name, $mod.SizeMB, $mod.Source)
+        }
+        Write-Host ''
+        Write-Host '[номер/список] переключить  [A] все  [N] снять все  [C] как в клиенте'
+        Write-Host '[S] сохранить профиль  [R] сохранить и запустить сервер  [Q] отмена'
+        $answer = (Read-Host 'Команда').Trim()
+        if ($answer -match '^[Ss]$') {
+            $chosen = @($Inventory | Where-Object { $selected.ContainsKey($_.Name) } | ForEach-Object { $_.Name })
+            return [pscustomobject]@{ Cancelled = $false; Selected = $chosen; StartServer = $false }
+        }
+        if ($answer -match '^[Rr]$') {
+            $chosen = @($Inventory | Where-Object { $selected.ContainsKey($_.Name) } | ForEach-Object { $_.Name })
+            return [pscustomobject]@{ Cancelled = $false; Selected = $chosen; StartServer = $true }
+        }
+        if ($answer -match '^[Qq]$') { return [pscustomobject]@{ Cancelled = $true; Selected = @(); StartServer = $false } }
+        if ($answer -match '^[Aa]$') { foreach ($mod in $Inventory) { $selected[$mod.Name] = $true }; continue }
+        if ($answer -match '^[Nn]$') { $selected.Clear(); continue }
+        if ($answer -match '^[Cc]$') {
+            $selected.Clear()
+            foreach ($name in $ClientEnabled) { $selected[[string]$name] = $true }
+            continue
+        }
+        foreach ($part in ($answer -split '[,; ]+' | Where-Object { $_ })) {
+            $index = 0
+            if ([int]::TryParse($part, [ref]$index) -and $index -ge 1 -and $index -le $Inventory.Count) {
+                $name = [string]$Inventory[$index - 1].Name
+                if ($selected.ContainsKey($name)) { $selected.Remove($name) } else { $selected[$name] = $true }
+            }
+        }
+    }
+}
+
+function Show-HostModSelector {
+    param(
+        [object[]]$Inventory,
+        [string[]]$DefaultSelected,
+        [string[]]$ClientEnabled,
+        [string]$WorldName
+    )
+
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+        if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+            throw 'Windows Forms требует STA. Запустите лаунчер через штатный BAT.'
+        }
+    } catch {
+        Write-Warn ('Графический выбор модов недоступен; использую текстовый режим. Причина: ' + $_.Exception.Message)
+        return Show-HostModSelectorConsole -Inventory $Inventory -DefaultSelected $DefaultSelected -ClientEnabled $ClientEnabled -WorldName $WorldName
+    }
+
+    $defaultLookup = @{}
+    foreach ($name in $DefaultSelected) { if ($name) { $defaultLookup[[string]$name] = $true } }
+    $clientLookup = @{}
+    foreach ($name in $ClientEnabled) { if ($name) { $clientLookup[[string]$name] = $true } }
+    $result = [pscustomobject]@{ Cancelled = $true; Selected = @(); StartServer = $false }
+
+    # Palette: dark slate with restrained warm accent. Use a table layout so
+    # controls remain visible at different DPI settings and window sizes.
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Terraria Cloud Launcher | Профиль модов хоста'
+    $form.StartPosition = 'CenterScreen'
+    $form.Size = [System.Drawing.Size]::new(1080, 720)
+    $form.MinimumSize = [System.Drawing.Size]::new(820, 560)
+    $form.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+    $form.BackColor = [System.Drawing.Color]::FromArgb(18, 24, 35)
+    $form.ForeColor = [System.Drawing.Color]::FromArgb(232, 237, 245)
+    $form.ShowInTaskbar = $true
+    $form.KeyPreview = $true
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+
+    $layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $layout.Dock = 'Fill'
+    $layout.ColumnCount = 1
+    $layout.RowCount = 3
+    $layout.Padding = [System.Windows.Forms.Padding]::new(12)
+    $layout.BackColor = $form.BackColor
+    [void]$layout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 150))
+    [void]$layout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+    [void]$layout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 76))
+
+    $header = New-Object System.Windows.Forms.Panel
+    $header.Dock = 'Fill'
+    $header.BackColor = [System.Drawing.Color]::FromArgb(29, 38, 54)
+    $header.Padding = [System.Windows.Forms.Padding]::new(14, 10, 14, 8)
+
+    $title = New-Object System.Windows.Forms.Label
+    $title.Text = ('Профиль модов  /  ' + $WorldName)
+    $title.AutoSize = $true
+    $title.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 15, [System.Drawing.FontStyle]::Bold)
+    $title.ForeColor = [System.Drawing.Color]::FromArgb(239, 195, 106)
+    $title.Left = 14
+    $title.Top = 8
+    $header.Controls.Add($title)
+
+    $subtitle = New-Object System.Windows.Forms.Label
+    $subtitle.Text = 'Выберите моды для серверного запуска. Настройки обычного клиента не изменяются.'
+    $subtitle.AutoSize = $true
+    $subtitle.ForeColor = [System.Drawing.Color]::FromArgb(182, 194, 211)
+    $subtitle.Left = 16
+    $subtitle.Top = 40
+    $header.Controls.Add($subtitle)
+
+    $searchLabel = New-Object System.Windows.Forms.Label
+    $searchLabel.Text = 'Поиск'
+    $searchLabel.AutoSize = $true
+    $searchLabel.ForeColor = [System.Drawing.Color]::FromArgb(213, 221, 232)
+    $searchLabel.Left = 16
+    $searchLabel.Top = 77
+    $header.Controls.Add($searchLabel)
+
+    $search = New-Object System.Windows.Forms.TextBox
+    $search.Left = 72
+    $search.Top = 72
+    $search.Width = 430
+    $search.Height = 27
+    $search.Anchor = 'Top,Left,Right'
+    $search.BorderStyle = 'FixedSingle'
+    $search.BackColor = [System.Drawing.Color]::FromArgb(14, 19, 29)
+    $search.ForeColor = [System.Drawing.Color]::FromArgb(242, 245, 249)
+    $search.Font = [System.Drawing.Font]::new('Segoe UI', 10)
+    $header.Controls.Add($search)
+
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Text = ('Найдено файлов .tmod: {0}. Отметки = список enabled.json.' -f $Inventory.Count)
+    $hint.AutoSize = $true
+    $hint.Left = 520
+    $hint.Top = 78
+    $hint.ForeColor = [System.Drawing.Color]::FromArgb(159, 174, 195)
+    $hint.Anchor = 'Top,Left,Right'
+    $header.Controls.Add($hint)
+
+    $toolbar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $toolbar.Dock = 'Bottom'
+    $toolbar.Height = 38
+    $toolbar.WrapContents = $false
+    $toolbar.FlowDirection = 'LeftToRight'
+    $toolbar.BackColor = $header.BackColor
+    $toolbar.Padding = [System.Windows.Forms.Padding]::new(0, 4, 0, 0)
+
+    function Set-HostModButtonStyle {
+        param($Button, [bool]$Accent = $false)
+        $Button.Height = 32
+        $Button.Margin = [System.Windows.Forms.Padding]::new(0, 0, 8, 0)
+        $Button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+        $Button.FlatAppearance.BorderSize = 0
+        if ($Accent) {
+            $Button.BackColor = [System.Drawing.Color]::FromArgb(218, 174, 92)
+            $Button.ForeColor = [System.Drawing.Color]::FromArgb(24, 29, 38)
+            $Button.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9, [System.Drawing.FontStyle]::Bold)
+        } else {
+            $Button.BackColor = [System.Drawing.Color]::FromArgb(49, 63, 84)
+            $Button.ForeColor = [System.Drawing.Color]::FromArgb(232, 237, 245)
+        }
+    }
+
+    $btnAll = New-Object System.Windows.Forms.Button
+    $btnAll.Text = 'Все видимые'; $btnAll.Width = 112
+    Set-HostModButtonStyle $btnAll
+    $btnNone = New-Object System.Windows.Forms.Button
+    $btnNone.Text = 'Снять видимые'; $btnNone.Width = 126
+    Set-HostModButtonStyle $btnNone
+    $btnClient = New-Object System.Windows.Forms.Button
+    $btnClient.Text = 'Как в клиенте'; $btnClient.Width = 122
+    Set-HostModButtonStyle $btnClient
+    $btnClear = New-Object System.Windows.Forms.Button
+    $btnClear.Text = 'Очистить выбор'; $btnClear.Width = 124
+    Set-HostModButtonStyle $btnClear
+    $toolbar.Controls.AddRange(@($btnAll, $btnNone, $btnClient, $btnClear))
+    $header.Controls.Add($toolbar)
+
+    $grid = New-Object System.Windows.Forms.DataGridView
+    $grid.Dock = 'Fill'
+    $grid.AllowUserToAddRows = $false
+    $grid.AllowUserToDeleteRows = $false
+    $grid.AllowUserToResizeRows = $false
+    $grid.RowHeadersVisible = $false
+    $grid.MultiSelect = $false
+    $grid.SelectionMode = [System.Windows.Forms.DataGridViewSelectionMode]::FullRowSelect
+    $grid.AutoSizeColumnsMode = [System.Windows.Forms.DataGridViewAutoSizeColumnsMode]::Fill
+    $grid.EditMode = [System.Windows.Forms.DataGridViewEditMode]::EditOnEnter
+    $grid.BackgroundColor = [System.Drawing.Color]::FromArgb(21, 29, 42)
+    $grid.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+    $grid.GridColor = [System.Drawing.Color]::FromArgb(48, 61, 80)
+    $grid.EnableHeadersVisualStyles = $false
+    $grid.ColumnHeadersHeight = 38
+    $grid.RowTemplate.Height = 34
+    $grid.DefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(25, 34, 49)
+    $grid.DefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(230, 236, 245)
+    $grid.DefaultCellStyle.SelectionBackColor = [System.Drawing.Color]::FromArgb(54, 75, 101)
+    $grid.DefaultCellStyle.SelectionForeColor = [System.Drawing.Color]::White
+    $grid.DefaultCellStyle.Padding = [System.Windows.Forms.Padding]::new(5, 0, 5, 0)
+    $grid.AlternatingRowsDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 58)
+    $grid.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.Color]::FromArgb(39, 52, 72)
+    $grid.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::FromArgb(225, 233, 244)
+    $grid.ColumnHeadersDefaultCellStyle.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 9, [System.Drawing.FontStyle]::Bold)
+    $grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = $grid.ColumnHeadersDefaultCellStyle.BackColor
+    $grid.RowHeadersDefaultCellStyle.BackColor = $grid.ColumnHeadersDefaultCellStyle.BackColor
+
+    $checkColumn = New-Object System.Windows.Forms.DataGridViewCheckBoxColumn
+    $checkColumn.Name = 'Enabled'
+    $checkColumn.HeaderText = 'Включён'
+    $checkColumn.FillWeight = 12
+    $checkColumn.MinimumWidth = 82
+    $checkColumn.SortMode = [System.Windows.Forms.DataGridViewColumnSortMode]::NotSortable
+    $checkColumn.DefaultCellStyle.Alignment = [System.Windows.Forms.DataGridViewContentAlignment]::MiddleCenter
+    [void]$grid.Columns.Add($checkColumn)
+
+    $nameColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+    $nameColumn.Name = 'ModName'
+    $nameColumn.HeaderText = 'Внутреннее имя мода'
+    $nameColumn.ReadOnly = $true
+    $nameColumn.FillWeight = 34
+    $nameColumn.SortMode = [System.Windows.Forms.DataGridViewColumnSortMode]::NotSortable
+    [void]$grid.Columns.Add($nameColumn)
+
+    $sizeColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+    $sizeColumn.Name = 'Size'
+    $sizeColumn.HeaderText = 'Размер'
+    $sizeColumn.ReadOnly = $true
+    $sizeColumn.FillWeight = 10
+    $sizeColumn.SortMode = [System.Windows.Forms.DataGridViewColumnSortMode]::NotSortable
+    [void]$grid.Columns.Add($sizeColumn)
+
+    $sourceColumn = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+    $sourceColumn.Name = 'Source'
+    $sourceColumn.HeaderText = 'Источник файла'
+    $sourceColumn.ReadOnly = $true
+    $sourceColumn.FillWeight = 28
+    $sourceColumn.SortMode = [System.Windows.Forms.DataGridViewColumnSortMode]::NotSortable
+    [void]$grid.Columns.Add($sourceColumn)
+
+    foreach ($mod in $Inventory) {
+        $isChecked = $defaultLookup.ContainsKey([string]$mod.Name)
+        $rowIndex = $grid.Rows.Add([bool]$isChecked, [string]$mod.Name, (([string]$mod.SizeMB) + ' МБ'), [string]$mod.Source)
+        $grid.Rows[$rowIndex].Tag = $mod
+    }
+
+    $bottom = New-Object System.Windows.Forms.Panel
+    $bottom.Dock = 'Fill'
+    $bottom.BackColor = [System.Drawing.Color]::FromArgb(29, 38, 54)
+
+    $countLabel = New-Object System.Windows.Forms.Label
+    $countLabel.AutoSize = $true
+    $countLabel.Left = 14
+    $countLabel.Top = 26
+    $countLabel.ForeColor = [System.Drawing.Color]::FromArgb(202, 213, 228)
+    $bottom.Controls.Add($countLabel)
+
+    $buttonBar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $buttonBar.Dock = 'Right'
+    $buttonBar.Width = 560
+    $buttonBar.WrapContents = $false
+    $buttonBar.FlowDirection = 'RightToLeft'
+    $buttonBar.Padding = [System.Windows.Forms.Padding]::new(8, 18, 8, 0)
+    $buttonBar.BackColor = $bottom.BackColor
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'Отмена'; $btnCancel.Width = 92
+    Set-HostModButtonStyle $btnCancel
+    $btnSaveRun = New-Object System.Windows.Forms.Button
+    $btnSaveRun.Text = 'Сохранить и запустить'; $btnSaveRun.Width = 174
+    Set-HostModButtonStyle $btnSaveRun $true
+    $btnSave = New-Object System.Windows.Forms.Button
+    $btnSave.Text = 'Только сохранить'; $btnSave.Width = 142
+    Set-HostModButtonStyle $btnSave
+    $buttonBar.Controls.AddRange(@($btnCancel, $btnSaveRun, $btnSave))
+    $bottom.Controls.Add($buttonBar)
+
+    $updateCount = {
+        $selectedCount = 0
+        $visibleCount = 0
+        foreach ($row in $grid.Rows) {
+            if ($row.Visible) { $visibleCount++ }
+            if ([bool]$row.Cells['Enabled'].Value) { $selectedCount++ }
+        }
+        $countLabel.Text = ('Выбрано: {0} из {1}    |    На экране: {2}' -f $selectedCount, $Inventory.Count, $visibleCount)
+    }.GetNewClosure()
+
+    $searchHandler = {
+        try {
+            if ($grid.IsCurrentCellInEditMode) { $grid.EndEdit() }
+            $grid.CurrentCell = $null
+            $grid.ClearSelection()
+            $query = [string]$search.Text
+            $grid.SuspendLayout()
+            foreach ($row in $grid.Rows) {
+                $name = [string]$row.Cells['ModName'].Value
+                $source = [string]$row.Cells['Source'].Value
+                $row.Visible = [string]::IsNullOrWhiteSpace($query) -or
+                    $name.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    $source.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            }
+            $grid.ResumeLayout()
+            & $updateCount
+        } catch {
+            try { $grid.ResumeLayout() } catch { }
+            Write-Log ('Ошибка фильтрации списка модов: ' + $_.Exception.ToString()) 'WARN'
+            [System.Windows.Forms.MessageBox]::Show('Не удалось применить фильтр. Очистите поиск и попробуйте ещё раз.', 'Фильтр модов', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+    }.GetNewClosure()
+
+    $dirtyHandler = {
+        if ($grid.IsCurrentCellDirty) { [void]$grid.CommitEdit([System.Windows.Forms.DataGridViewDataErrorContexts]::Commit) }
+    }.GetNewClosure()
+    $cellChangedHandler = { & $updateCount }.GetNewClosure()
+    $allHandler = { foreach ($row in $grid.Rows) { if ($row.Visible) { $row.Cells['Enabled'].Value = $true } }; & $updateCount }.GetNewClosure()
+    $noneVisibleHandler = { foreach ($row in $grid.Rows) { if ($row.Visible) { $row.Cells['Enabled'].Value = $false } }; & $updateCount }.GetNewClosure()
+    $clearHandler = { foreach ($row in $grid.Rows) { $row.Cells['Enabled'].Value = $false }; & $updateCount }.GetNewClosure()
+    $clientHandler = {
+        foreach ($row in $grid.Rows) {
+            $name = [string]$row.Cells['ModName'].Value
+            $row.Cells['Enabled'].Value = $clientLookup.ContainsKey($name)
+        }
+        & $updateCount
+    }.GetNewClosure()
+
+    $finishHandler = {
+        param([bool]$StartServer)
+        try {
+            if ($grid.IsCurrentCellInEditMode) { $grid.EndEdit() }
+            $chosen = New-Object System.Collections.Generic.List[string]
+            foreach ($row in $grid.Rows) {
+                if ([bool]$row.Cells['Enabled'].Value) { $chosen.Add([string]$row.Cells['ModName'].Value) }
+            }
+            if ($StartServer -and $chosen.Count -eq 0) {
+                $answer = [System.Windows.Forms.MessageBox]::Show(
+                    'Не выбран ни один мод. Запустить сервер без модов?',
+                    'Подтверждение запуска',
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                    [System.Windows.Forms.MessageBoxIcon]::Question)
+                if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            }
+            $result.Cancelled = $false
+            $result.Selected = @($chosen.ToArray())
+            $result.StartServer = $StartServer
+            $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $form.Close()
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show(('Не удалось применить выбор: ' + $_.Exception.Message), 'Terraria Cloud Launcher', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            Write-Log ('Ошибка подтверждения профиля модов: ' + $_.Exception.ToString()) 'ERROR'
+        }
+    }.GetNewClosure()
+
+    $saveHandler = { & $finishHandler $false }.GetNewClosure()
+    $runHandler = { & $finishHandler $true }.GetNewClosure()
+    $cancelHandler = { $result.Cancelled = $true; $result.StartServer = $false; $form.DialogResult = [System.Windows.Forms.DialogResult]::Cancel; $form.Close() }.GetNewClosure()
+    $escapeHandler = { if ($_.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $result.Cancelled = $true; $form.Close() } }.GetNewClosure()
+    $closingHandler = { if ($result.Cancelled -and -not $result.Selected) { $result.StartServer = $false } }.GetNewClosure()
+
+    $search.Add_TextChanged($searchHandler)
+    $grid.Add_CurrentCellDirtyStateChanged($dirtyHandler)
+    $grid.Add_CellValueChanged($cellChangedHandler)
+    $grid.Add_DataError({ param($sender, $e) $e.ThrowException = $false }.GetNewClosure())
+    $btnAll.Add_Click($allHandler)
+    $btnNone.Add_Click($noneVisibleHandler)
+    $btnClient.Add_Click($clientHandler)
+    $btnClear.Add_Click($clearHandler)
+    $btnSave.Add_Click($saveHandler)
+    $btnSaveRun.Add_Click($runHandler)
+    $btnCancel.Add_Click($cancelHandler)
+    $form.Add_KeyDown($escapeHandler)
+    $form.Add_FormClosing($closingHandler)
+
+    $layout.Controls.Add($header, 0, 0)
+    $layout.Controls.Add($grid, 0, 1)
+    $layout.Controls.Add($bottom, 0, 2)
+    $form.Controls.Add($layout)
+    & $updateCount
+    [void]$form.ShowDialog()
+    try { $grid.CancelEdit() } catch { }
+    $form.Dispose()
+    return $result
+}
+
+function Prepare-HostModSelection {
+    param(
+        [Parameter(Mandatory = $true)]$Installation,
+        [Parameter(Mandatory = $true)]$World
+    )
+
+    $worldId = [string]$World.id
+    $worldName = [string]$World.name
+    $safeId = [regex]::Replace($worldId, '[^A-Za-z0-9._-]', '_')
+    $serverSaveDirectory = Join-Path $script:HostServerDataRoot $safeId
+    $modsDirectory = Join-Path $serverSaveDirectory 'Mods'
+    New-Item -ItemType Directory -Path $serverSaveDirectory, $modsDirectory -Force | Out-Null
+
+    Write-Info 'Сканирую локальные моды tModLoader и Steam Workshop...'
+    $inventory = @(Get-HostModInventory -Installation $Installation)
+    if ($inventory.Count -eq 0) {
+        Write-Warn ('Не найдено ни одного .tmod. Проверена папка: ' + $script:ClientModsDirectory)
+        $continueVanilla = Read-Host 'Продолжить запуск без модов? (Y/N)'
+        if ($continueVanilla -notmatch '^[YyДд]$') { return $null }
+        $emptyJson = '[]'
+        [IO.File]::WriteAllText((Join-Path $modsDirectory 'enabled.json'), $emptyJson, ([System.Text.UTF8Encoding]::new($false)))
+        return [pscustomobject]@{ ModsDirectory = $modsDirectory; SaveDirectory = $serverSaveDirectory; EnabledCount = 0; AvailableCount = 0; EnabledNames = [string[]]@(); StartServer = $true }
+    }
+
+    $profilePath = Get-HostModProfilePath -WorldId $worldId
+    $knownInventoryNames = [string[]]@($inventory | ForEach-Object { [string]$_.Name })
+    $clientEnabled = [string[]](Get-ClientEnabledModNames -KnownNames $knownInventoryNames)
+    $defaultSelected = @()
+    if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
+        try {
+            $profileText = [IO.File]::ReadAllText($profilePath, [Text.Encoding]::UTF8)
+            $profile = ConvertFrom-Json -InputObject $profileText -ErrorAction Stop
+            $knownForProfile = [string[]]@($inventory | ForEach-Object { [string]$_.Name })
+            $defaultSelected = [string[]](Get-JsonModNameList -Value $profile.enabledMods -KnownNames $knownForProfile -Context 'профиль модов')
+            Write-Info ('Загружен предыдущий профиль модов этого мира: ' + $defaultSelected.Count + ' активных.')
+            if ($defaultSelected.Count -gt 0) { Write-Log ('Loaded enabled mod names: ' + ($defaultSelected -join ' | ')) }
+        } catch {
+            Write-Warn 'Профиль модов повреждён. Для начального выбора использую список модов клиента.'
+            $defaultSelected = @($clientEnabled)
+        }
+    } elseif ($clientEnabled.Count -gt 0) {
+        $defaultSelected = @($clientEnabled)
+        Write-Info ('По умолчанию отмечены моды, активные в обычном tModLoader: ' + $defaultSelected.Count + '.')
+    } else {
+        $defaultSelected = @($inventory | ForEach-Object { $_.Name })
+        Write-Warn 'В клиентском enabled.json нет списка. По умолчанию отмечены все найденные моды; отключите лишние перед запуском.'
+    }
+
+    $inventoryLookup = @{}
+    foreach ($mod in $inventory) { $inventoryLookup[[string]$mod.Name] = $true }
+    $missingDefault = @($defaultSelected | Where-Object { -not $inventoryLookup.ContainsKey([string]$_) })
+    if ($missingDefault.Count -gt 0) {
+        Write-Warn ('В профиле указаны моды, файлы которых не найдены локально: ' + ($missingDefault -join ', '))
+        Write-Log ('Missing mod binaries: ' + ($missingDefault -join ', ')) 'WARN'
+    }
+
+    $copied = 0
+    foreach ($mod in $inventory) {
+        $destination = Join-Path $modsDirectory ($mod.Name + '.tmod')
+        $needsCopy = $true
+        if (Test-Path -LiteralPath $destination -PathType Leaf) {
+            try {
+                $existing = Get-Item -LiteralPath $destination
+                if ($existing.Length -eq $mod.Length) {
+                    if ($existing.LastWriteTimeUtc -eq $mod.LastWriteTimeUtc) {
+                        $needsCopy = $false
+                    } elseif ((Get-Sha256Hex -Path $destination) -eq (Get-Sha256Hex -Path $mod.Path)) {
+                        $needsCopy = $false
+                    }
+                }
+            } catch { }
+        }
+        if ($needsCopy) {
+            Copy-VerifiedFile -Source $mod.Path -Destination $destination | Out-Null
+            $copied++
+        }
+    }

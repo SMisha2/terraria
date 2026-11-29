@@ -1,0 +1,52 @@
+{
+  "product": "Terraria Cloud Launcher",
+  "schemaVersion": 1,
+  "version": "2026.11.29.24",
+  "minimumUpdaterVersion": "1.1.0",
+  "releaseNotes": "Добавлена автоматическая проверка обновлений при каждом запуске BAT. Конфигурация, миры, профили модов и резервные копии сохраняются.",
+  "files": [
+    {
+      "path": "TerrariaCloud.ps1",
+      "sizeBytes": 179823,
+      "sha256": "0b7eccceea08be4bea22da604e542f2b2c9874d4237ddc2b01eb38aa9b917843",
+      "parts": [
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.24/TerrariaCloud.ps1.part01",
+          "sizeBytes": 35955,
+          "sha256": "b2a03076b124a8d46d40645473e997343a37ceaf5c5b619bc2ea4f6502ca65a1"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.24/TerrariaCloud.ps1.part02",
+          "sizeBytes": 35839,
+          "sha256": "ce9ff17c50cabfd1806e41fa6d2cca56329925416d643fa3721f8caf9786139b"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.24/TerrariaCloud.ps1.part03",
+          "sizeBytes": 35939,
+          "sha256": "498c63753ebefdd3021b495d9c3e92e3d229038ea2005df313019af5580213e2"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.24/TerrariaCloud.ps1.part04",
+          "sizeBytes": 35994,
+          "sha256": "ca5aaf80c9a1d4548f2c40c076094bf6f27be706bd614b7c0e5d9eb28e97d29f"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.24/TerrariaCloud.ps1.part05",
+          "sizeBytes": 35947,
+          "sha256": "981c417421340e75a1f28f2973ce5a41feeb044d11254501d8650fb1ab764789"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.24/TerrariaCloud.ps1.part06",
+          "sizeBytes": 149,
+          "sha256": "334f6421d65b5b08aeeb6862e258567765a4bd6163c82a55345a21629e6f7618"
+        }
+      ]
+    },
+    {
+      "path": "launcher-version.txt",
+      "url": "https://raw.githubusercontent.com/SMisha2/terraria/main/updates/2026.11.29.24/launcher-version.txt",
+      "sizeBytes": 14,
+      "sha256": "984339f5d52e35443ab9a1f42b207f67f43cb2e5580dd1c7b9e9203901d0f1b2"
+    }
+  ]
+}

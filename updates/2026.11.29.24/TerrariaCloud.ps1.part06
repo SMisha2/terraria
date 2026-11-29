@@ -1,0 +1,4 @@
+    Write-Host ('Лог: ' + $script:LogPath) -ForegroundColor Gray
+    Read-Host 'Нажмите Enter для выхода' | Out-Null
+    exit 1
+}
