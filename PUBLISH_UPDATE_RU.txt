@@ -1,0 +1,17 @@
+ПУБЛИКАЦИЯ ОБНОВЛЕНИЙ TERRARIA CLOUD LAUNCHER
+
+1. Увеличьте версию в формате YYYY.MM.DD.N.
+2. Загрузите новую TerrariaCloud.ps1 и launcher-version.txt в updates/<version>/.
+3. Выполните в PowerShell:
+   (Get-Item .\TerrariaCloud.ps1).Length
+   (Get-FileHash .\TerrariaCloud.ps1 -Algorithm SHA256).Hash
+   Повторите для launcher-version.txt.
+4. Обновите updates/latest.json: version, releaseNotes, files[].url, sizeBytes и sha256.
+5. Сохраните изменения в main. При следующем запуске BAT пользователи получат новую версию.
+6. Допустимо указывать прямой HTTPS raw.githubusercontent.com URL. Для больших файлов можно использовать parts: список URL, размер и SHA-256 каждой части; updater склеит их бинарно и проверит общую SHA-256.
+7. Не перезаписывайте старые release folders.
+8. Не включайте config/config.json, API_KEY, миры, профили модов или резервные копии в обновления.
+9. Для изменения BAT/LauncherUpdater.ps1 нужен новый полный ZIP; для изменения Code.gs владелец вручную развёртывает новую версию Apps Script.
+
+Текущая версия: 2026.11.29.24
+Manifest: https://raw.githubusercontent.com/SMisha2/terraria/main/updates/latest.json
